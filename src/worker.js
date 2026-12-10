@@ -32,10 +32,10 @@ export default {
       if (url.pathname === '/webhook' && request.method === 'POST') return handleWebhook(request, env);
       if (url.pathname === '/') return html(PLAYER_HTML);
       if (url.pathname === '/manifest.webmanifest') {
-        return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
+        return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json', 'cache-control': 'public, max-age=86400' } });
       }
       if (url.pathname === '/icon.svg') {
-        return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml' } });
+        return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml', 'cache-control': 'public, max-age=604800, immutable' } });
       }
       if (url.pathname === '/sw.js') {
         return new Response(SERVICE_WORKER, {
@@ -43,9 +43,9 @@ export default {
         });
       }
 
-      if (url.pathname === '/api/tracks') return listTracks(url, env);
-      if (url.pathname === '/api/channels') return listChannels(env);
-      if (url.pathname === '/api/stats') return stats(env);
+      if (url.pathname === '/api/tracks') return listTracks(url, env, request);
+      if (url.pathname === '/api/channels') return listChannels(env, false, request);
+      if (url.pathname === '/api/stats') return stats(env, request);
       if (url.pathname.startsWith('/api/admin/')) {
         if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
         if (url.pathname === '/api/admin/imports') return adminImports(env);
@@ -60,12 +60,24 @@ export default {
         }
         if (url.pathname === '/api/admin/remove-channel' && request.method === 'POST') {
           const body = await request.json().catch(() => ({}));
-          const chatId = String(body.channel || '');
+          const chatId = String(body.channel || '').trim();
+          if (!chatId) return json({ ok: false, message: 'No channel given.' }, 400);
           const known = await env.DB.prepare(
-            'SELECT chat_id, username FROM channels WHERE chat_id = ? OR username = ?',
+            'SELECT chat_id, username FROM channels WHERE chat_id = ? OR lower(username) = lower(?)',
           ).bind(chatId, chatId.replace(/^@/, '')).first().catch(() => null);
-          const ids = [...new Set([chatId, known?.chat_id,
+          const ids = [...new Set([chatId,
+            chatId.startsWith('@') ? '@' + chatId.slice(1).toLowerCase() : null,
+            known?.chat_id,
             known?.username ? '@' + known.username.toLowerCase() : null].filter(Boolean))];
+          // Canonical songs being removed may have hidden duplicates in
+          // other channels; promote one copy each so the song survives.
+          const orphaned = [];
+          for (const id of ids) {
+            const { results } = await env.DB.prepare(
+              "SELECT source_key FROM tracks WHERE source_key LIKE ? ESCAPE '\\'",
+            ).bind(escapeLike(id) + ':%').all().catch(() => ({ results: [] }));
+            orphaned.push(...results.map((r) => r.source_key));
+          }
           for (const id of ids) {
             const prefix = escapeLike(id) + ':%';
             await env.DB.prepare("DELETE FROM tracks WHERE source_key LIKE ? ESCAPE '\\'")
@@ -80,6 +92,7 @@ export default {
               .bind(id).run();
             await env.DB.prepare('DELETE FROM channels WHERE chat_id = ?').bind(id).run();
           }
+          for (const key of orphaned) await promoteDuplicate(env, key);
           return json({ ok: true, message: 'Channel removed from the player.' });
         }
         if (url.pathname === '/api/admin/approvals') {
@@ -102,22 +115,30 @@ export default {
           const body = await request.json().catch(() => ({}));
           const hours = [0, 1, 6, 12, 24].includes(Number(body.interval_hours))
             ? Number(body.interval_hours) : 6;
-          await env.DB.prepare(
+          const updated = await env.DB.prepare(
             'UPDATE channels SET scan_interval_hours = ? WHERE chat_id = ?',
           ).bind(hours, String(body.channel || '')).run();
+          if (!updated.meta?.changes) {
+            return json({ ok: false, message: 'Unknown channel.' }, 404);
+          }
           return json({ ok: true, message: hours ? `Auto-scan every ${hours}h.` : 'Auto-scan off.' });
         }
         if (url.pathname === '/api/admin/delete-track' && request.method === 'POST') {
           const body = await request.json().catch(() => ({}));
           const delId = String(body.id || '');
+          const existing = await env.DB.prepare(
+            'SELECT hidden, hidden_reason FROM tracks WHERE source_key = ?',
+          ).bind(delId).first().catch(() => null);
+          if (!existing) return json({ ok: false, message: 'Unknown song.' }, 404);
+          if (existing.hidden && existing.hidden_reason === 'removed') {
+            // Already removed: do not promote another duplicate on a repeat
+            // delete, or the same file would end up visible twice.
+            return json({ ok: true, message: 'Song already removed.' });
+          }
           await env.DB.prepare(
             "UPDATE tracks SET hidden = 1, hidden_reason = 'removed' WHERE source_key = ?",
           ).bind(delId).run();
-          await env.DB.prepare(
-            `UPDATE tracks SET hidden = 0, hidden_reason = NULL, duplicate_of = NULL
-             WHERE source_key = (SELECT source_key FROM tracks
-               WHERE duplicate_of = ? AND hidden_reason = 'duplicate' LIMIT 1)`,
-          ).bind(delId).run();
+          await promoteDuplicate(env, delId);
           return json({ ok: true, message: 'Song removed from the player.' });
         }
         if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
@@ -128,12 +149,15 @@ export default {
         return json({ error: 'not found' }, 404);
       }
 
-      const streamMatch = url.pathname.match(/^\/stream\/(.+)$/);
-      if (streamMatch) return streamTrack(request, env, decodeURIComponent(streamMatch[1]));
-      const downloadMatch = url.pathname.match(/^\/download\/(.+)$/);
-      if (downloadMatch) return streamTrack(request, env, decodeURIComponent(downloadMatch[1]), true);
-      const coverMatch = url.pathname.match(/^\/cover\/(.+)$/);
-      if (coverMatch) return streamCover(env, decodeURIComponent(coverMatch[1]));
+      const streamMatch = url.pathname.match(/^\/(?:stream|download|cover)\/(.+)$/);
+      if (streamMatch) {
+        let id;
+        try { id = decodeURIComponent(streamMatch[1]); }
+        catch { return json({ error: 'bad request' }, 400); }
+        if (url.pathname.startsWith('/stream/')) return streamTrack(request, env, id);
+        if (url.pathname.startsWith('/download/')) return streamTrack(request, env, id, true);
+        return streamCover(request, env, id);
+      }
 
       return json({ error: 'not found' }, 404);
     } catch (err) {
@@ -144,19 +168,38 @@ export default {
 
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
-      // One cron run at a time: claim a 90s lock in bot_state so overlapping
+      // Fast path: ONE cheap query decides whether anything is due.
+      // Idle minutes cost a single D1 read and zero writes (no lock churn).
+      const due = await env.DB.prepare(
+        `SELECT
+           EXISTS(SELECT 1 FROM channel_imports WHERE status = 'active') AS imp,
+           EXISTS(SELECT 1 FROM channels WHERE scan_interval_hours > 0 AND (
+             (last_full_scan_at IS NOT NULL AND last_full_scan_at < unixepoch() - 86400) OR
+             (last_checked_at IS NOT NULL
+               AND last_checked_at < unixepoch() - scan_interval_hours * 3600))) AS rescan,
+           EXISTS(SELECT 1 FROM bot_messages WHERE delete_at <= unixepoch()) AS cleanup,
+           COALESCE((SELECT expires_at FROM bot_state WHERE key = 'last_verify'), 0)
+             <= unixepoch() AS verify`,
+      ).first().catch(() => null);
+      if (!due) return;
+      if (!due.imp && !due.rescan && !due.verify) {
+        if (due.cleanup) await cleanupBotMessages(env);
+        return;
+      }
+      // One cron run at a time: claim a 180s lock in bot_state so overlapping
       // triggers cannot process the same import batch twice.
       const token = randomId();
       const claimed = await env.DB.prepare(
         `INSERT INTO bot_state (key, value, expires_at)
-         VALUES ('cron_lock', ?, unixepoch() + 90)
+         VALUES ('cron_lock', ?, unixepoch() + 180)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value,
            expires_at = excluded.expires_at
          WHERE bot_state.expires_at < unixepoch()`,
       ).bind(token).run().catch(() => null);
       if (!claimed?.meta?.changes) return;
       try {
-        await Promise.all([processImportBatch(env), cleanupBotMessages(env)]);
+        await processImportBatch(env);
+        if (due.cleanup) await cleanupBotMessages(env);
       } finally {
         await env.DB.prepare("DELETE FROM bot_state WHERE key = 'cron_lock' AND value = ?")
           .bind(token).run().catch(() => {});
@@ -177,22 +220,26 @@ async function handleWebhook(request, env) {
   if (!update) return json({ ok: true });
 
   if (update.callback_query) {
-    await handleCallback(env, update.callback_query).catch((err) => console.error(err));
+    await handleCallback(env, update.callback_query, new URL(request.url).origin)
+      .catch((err) => console.error(err));
     return json({ ok: true });
   }
 
   const edited = update.edited_channel_post;
   const post = update.channel_post || edited;
-  if (post) {
+  if (post) { try {
     // Any channel where the bot is admin: index songs in place.
     await rememberChannel(env, post.chat);
     const track = extractTrack(post, channelSourceKey(post));
     if (edited) {
       // An edit updates the row in place; removing the audio hides it.
       if (track) await indexTrack(env, track, post.message_id);
-      else await env.DB.prepare(
-        "UPDATE tracks SET hidden = 1, hidden_reason = 'unavailable' WHERE source_key = ?",
-      ).bind(channelSourceKey(post)).run();
+      else {
+        await env.DB.prepare(
+          "UPDATE tracks SET hidden = 1, hidden_reason = 'unavailable' WHERE source_key = ?",
+        ).bind(channelSourceKey(post)).run();
+        await promoteDuplicate(env, channelSourceKey(post));
+      }
     } else if (track) {
       // Same duplicate pipeline as scans/forwards, so a suspected duplicate
       // posted directly also waits for approval. Silent unless asking.
@@ -206,10 +253,12 @@ async function handleWebhook(request, env) {
         reply,
       });
     }
+    } catch (err) { console.error(err); }
     return json({ ok: true });
   }
 
   // Only the owner can feed the bot, so nobody else can post into the channel.
+
   const message = update.message;
   if (message && message.chat?.type === 'private' && env.OWNER_ID &&
       String(message.from?.id) === String(env.OWNER_ID)) {
@@ -246,7 +295,7 @@ async function handleOwnerMessage(env, message, origin = '') {
     return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
   }
   if (command === '/addchannel') {
-    const arg = text.slice(command.length).trim();
+    const arg = text.replace(/^\/addchannel(@\S+)?/i, '').trim();
     if (arg) return startChannelImport(env, arg, reply);
     await setBotState(env, 'awaiting_channel', '1', 600);
     return reply(
@@ -268,6 +317,7 @@ async function handleOwnerMessage(env, message, origin = '') {
   }
   if (command === '/stats') return reply(await botStatsText(env));
   if (command === '/settings') {
+    if (!env.ADMIN_SECRET) return reply('⚠️ ADMIN_SECRET is not set on the Worker, so settings links cannot work yet.');
     const token = await makeSettingsToken(env);
     return reply(
       '⚙️ Website settings (link works for 24 hours):\n' +
@@ -279,12 +329,23 @@ async function handleOwnerMessage(env, message, origin = '') {
     await clearBotState(env, 'awaiting_channel');
     return startChannelImport(env, text, reply);
   }
-  if (text === '/imports') return reply(await importStatusText(env));
-  if (text === '/cancelimport') return cancelImports(env, reply);
+  if (command === '/imports') return reply(await importStatusText(env));
+  if (command === '/cancelimport') return cancelImports(env, reply);
   if (/^\/import(\s|$)/i.test(text) || parseChannelRef(text)) {
     return startChannelImport(env, text.replace(/^\/import\s*/i, ''), reply);
   }
 
+  // A song forwarded with a t.me link in its caption is that song, not the
+  // linked post: ingest the attachment directly.
+  if (extractTrack(message, 'incoming')) {
+    await clearBotState(env, 'awaiting_channel');
+    return ingestCandidate(env, {
+      track: extractTrack(message, 'incoming'),
+      sourceKeys: sourceIdentities(message),
+      copyFrom: { chat_id: message.chat.id, message_id: message.message_id },
+      reply,
+    });
+  }
   const link = parseTelegramPostLink(message.text || message.caption || '');
   if (link) {
     // Inspect first: forward the post to a private dump chat just
@@ -337,41 +398,46 @@ async function handleOwnerMessage(env, message, origin = '') {
 // This is what catches the same song forwarded from two different channels:
 // the source differs, but the file identity (step 2) or the song info
 // (step 4) still matches.
-async function ingestCandidate(env, { track, sourceKeys, copyFrom, reply }) {
+async function ingestCandidate(env, { track, sourceKeys, copyFrom, reply, skipCleanup = false }) {
 
   if (!track) {
     await reply('That is not a song, so nothing was added to the player.');
     return { status: 'skipped_non_audio' };
   }
 
-  await cleanupPending(env);
+  if (!skipCleanup) await cleanupPending(env);
 
   for (const key of sourceKeys) {
     const seen = await env.DB.prepare('SELECT source_key FROM ingest_sources WHERE source_key = ?')
       .bind(key)
       .first();
     if (seen) {
-      await reply(`Already added: ${describeTrack(track)} — that exact post is in your channel.`);
+      await reply(`Already handled: ${describeTrack(track)} — that exact post was processed before.`);
       return { status: 'skipped_exact' };
     }
   }
 
   if (track.file_unique_id) {
     const existing = await env.DB.prepare(
-      'SELECT title, performer FROM tracks WHERE file_unique_id = ? AND duplicate_of IS NULL',
+      `SELECT title, performer, hidden, hidden_reason FROM tracks
+       WHERE file_unique_id = ? AND duplicate_of IS NULL`,
     )
       .bind(track.file_unique_id)
       .first();
-    if (existing) {
-      await reply(
-        `Already in your library: ${describeTrack(existing)}. ` +
-          'Same file, even though it came from a different channel.',
-      );
+    // A canonical copy whose post was deleted must not block this live copy:
+    // fall through and indexTrack swaps which post is canonical.
+    if (existing && existing.hidden_reason !== 'unavailable') {
+      await reply(existing.hidden_reason === 'removed'
+        ? 'That song was removed from the player before, so it stays removed.'
+        : existing.hidden
+          ? `Already indexed but hidden (over 20 MB): ${describeTrack(existing)}.`
+          : `Already in your library: ${describeTrack(existing)}. ` +
+            'Same file, even though it came from a different channel.');
       return { status: 'skipped_exact' };
     }
   }
 
-  const dedupeKey = track.file_unique_id || sourceKeys[0] || null;
+  const dedupeKey = track.file_unique_id || sourceKeys[0] || randomId();
   if (dedupeKey) {
     const pending = await env.DB.prepare(
       'SELECT status FROM pending_ingests WHERE dedupe_key = ?',
@@ -533,11 +599,13 @@ async function cleanupBotMessages(env) {
   const { results } = await env.DB.prepare(
     'SELECT chat_id, message_id FROM bot_messages WHERE delete_at <= unixepoch() LIMIT 50',
   ).all().catch(() => ({ results: [] }));
-  for (const row of results) {
-    await telegram(env, 'deleteMessage', { chat_id: row.chat_id, message_id: row.message_id })
-      .catch(() => {});
-    await env.DB.prepare('DELETE FROM bot_messages WHERE chat_id = ? AND message_id = ?')
-      .bind(row.chat_id, row.message_id).run().catch(() => {});
+  await Promise.all(results.map((row) =>
+    telegram(env, 'deleteMessage', { chat_id: row.chat_id, message_id: row.message_id })
+      .catch(() => {})));
+  if (results.length) {
+    await env.DB.prepare(
+      'DELETE FROM bot_messages WHERE delete_at <= unixepoch()',
+    ).run().catch(() => {});
   }
 }
 async function botStatsText(env) {
@@ -551,14 +619,14 @@ async function botStatsText(env) {
     `Active imports: ${imports?.n || 0}.`;
 }
 
-async function handleCallback(env, callback) {
+async function handleCallback(env, callback, origin = '') {
   if (String(callback.data || '').startsWith('menu:')) {
-    return handleMenuCallback(env, callback);
+    return handleMenuCallback(env, callback, origin);
   }
   return handleApprovalCallback(env, callback);
 }
 
-async function handleMenuCallback(env, callback) {
+async function handleMenuCallback(env, callback, origin = '') {
   const answer = (text) =>
     telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id, text });
   if (!env.OWNER_ID || String(callback.from?.id) !== String(env.OWNER_ID)) {
@@ -584,7 +652,10 @@ async function handleMenuCallback(env, callback) {
   if (action === 'imports') return reply(await importStatusText(env));
   if (action === 'cancelimport') return cancelImports(env, reply);
   if (action === 'settings') {
-    return reply('Send /settings and I will give you a private settings link for the website.');
+    if (!env.ADMIN_SECRET) return reply('⚠️ ADMIN_SECRET is not set on the Worker, so settings links cannot work yet.');
+    if (!origin) return reply('Send /settings and I will give you a private settings link.');
+    const token = await makeSettingsToken(env);
+    return reply('⚙️ Website settings (link works for 24 hours):\n' + `${origin}/#settings=${token}`);
   }
   return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
 }
@@ -599,6 +670,13 @@ async function decideApproval(env, id, action) {
     return { ok: false, message: 'That approval request expired. Send the song again.' };
   }
   if (action === 'skip') {
+    // Remember the skipped post, or every daily full scan would ask again.
+    let skippedKeys = [];
+    try { skippedKeys = JSON.parse(pending.source_keys || '[]'); } catch { skippedKeys = []; }
+    for (const key of skippedKeys) {
+      await env.DB.prepare('INSERT OR IGNORE INTO ingest_sources (source_key) VALUES (?)')
+        .bind(key).run().catch(() => {});
+    }
     await env.DB.prepare('DELETE FROM pending_ingests WHERE id = ?').bind(id).run();
     return { ok: true, message: `Skipped: ${describeTrack(pending)}` };
   }
@@ -628,7 +706,9 @@ async function decideApproval(env, id, action) {
       .bind(id).run();
     return { ok: false, message: 'That post no longer contains a song.' };
   }
-  const sourceKeys = JSON.parse(pending.source_keys || '[]');
+  let sourceKeys = [];
+  try { sourceKeys = JSON.parse(pending.source_keys || '[]'); } catch { sourceKeys = []; }
+  if (!Array.isArray(sourceKeys)) sourceKeys = [];
   const sourceKey =
     sourceKeys.find((k) => /^-?\d+:\d+$/.test(k)) ||
     sourceKeys.find((k) => /^@[A-Za-z0-9_]+:\d+$/.test(k)) ||
@@ -647,6 +727,7 @@ async function decideApproval(env, id, action) {
     "SELECT 1 AS x FROM tracks WHERE source_key = ? AND hidden_reason = 'removed'",
   ).bind(sourceKey).first().catch(() => null);
   if (removedRow) return { ok: true, message: 'That song was removed before, so it stays removed.' };
+  if (track.hidden) return { ok: true, message: 'Indexed, but it is over 20 MB so it stays hidden in the player.' };
   return { ok: true, message: `Added: ${describeTrack(pending)}` };
 }
 
@@ -661,19 +742,24 @@ async function handleApprovalCallback(env, callback) {
   const result = await decideApproval(env, match[2], match[1]);
   const chatId = callback.message?.chat?.id;
   const messageId = callback.message?.message_id;
-  if (result.ok && chatId && messageId) {
+  if ((result.ok || /Already handled|expired/.test(result.message)) && chatId && messageId) {
     await telegram(env, 'editMessageText', {
       chat_id: chatId, message_id: messageId, text: result.message,
     });
   }
-  return answer(result.message);
+  return answer(result.message.slice(0, 190));
 }
 
 async function findSuspectedDuplicate(env, track) {
   const { results } = await env.DB.prepare(
     `SELECT source_key, title, performer, duration, file_size
-     FROM tracks WHERE duplicate_of IS NULL AND hidden = 0`,
-  ).all();
+     FROM tracks WHERE duplicate_of IS NULL AND hidden = 0 AND (
+       title_norm = ? OR title_norm IS NULL OR (
+         duration IS NOT NULL AND ? IS NOT NULL AND ABS(duration - ?) <= 2
+         AND file_size IS NOT NULL AND ? IS NOT NULL
+         AND ABS(file_size - ?) <= MAX(file_size, ?) * 0.01))`,
+  ).bind(normalizeText(track.title), track.duration, track.duration,
+    track.file_size, track.file_size, track.file_size).all();
   let best = null;
   let bestScore = 0;
   for (const existing of results) {
@@ -691,8 +777,9 @@ async function cleanupPending(env) {
 }
 
 function describeTrack(track) {
-  const parts = [track.title || 'Untitled'];
-  if (track.performer) parts.push(`by ${track.performer}`);
+  const clip = (v) => String(v).length > 120 ? String(v).slice(0, 117) + '…' : String(v);
+  const parts = [clip(track.title || 'Untitled')];
+  if (track.performer) parts.push(`by ${clip(track.performer)}`);
   if (track.duration) parts.push(`(${Math.floor(track.duration / 60)}:${String(track.duration % 60).padStart(2, '0')})`);
   if (track.file_size) parts.push(`[${(track.file_size / 1_000_000).toFixed(1)} MB]`);
   return parts.join(' ');
@@ -702,6 +789,34 @@ function randomId() {
   return [...crypto.getRandomValues(new Uint8Array(8))]
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+// When a canonical song leaves the player (deleted, channel removed, post
+// deleted), promote one hidden duplicate copy from another channel so the
+// song does not vanish while a live copy exists. Only a copy that can
+// actually stream is promoted.
+async function promoteDuplicate(env, canonicalKey) {
+  const next = await env.DB.prepare(
+    `SELECT source_key FROM tracks
+     WHERE duplicate_of = ? AND hidden_reason = 'duplicate'
+       AND file_size IS NOT NULL AND file_size <= ?
+     ORDER BY updated_at LIMIT 1`,
+  ).bind(canonicalKey, MAX_STREAM_BYTES).first().catch(() => null);
+  if (!next) return;
+  // Demote the old canonical first: the partial unique index allows only
+  // one row per file with duplicate_of IS NULL, even a hidden/removed one.
+  await env.DB.prepare(
+    'UPDATE tracks SET duplicate_of = ? WHERE source_key = ?',
+  ).bind(next.source_key, canonicalKey).run().catch(() => {});
+  await env.DB.prepare(
+    `UPDATE tracks SET hidden = 0, hidden_reason = NULL, duplicate_of = NULL,
+       updated_at = unixepoch() WHERE source_key = ?`,
+  ).bind(next.source_key).run().catch(() => {});
+  // Remaining copies now duplicate the promoted row, so a later removal of
+  // that row can promote the next copy in turn.
+  await env.DB.prepare(
+    'UPDATE tracks SET duplicate_of = ? WHERE duplicate_of = ?',
+  ).bind(next.source_key, canonicalKey).run().catch(() => {});
 }
 
 // Index a post in place in its own channel (new post, edit, or scan). Exact-file duplicates posted directly are recorded as
@@ -714,12 +829,19 @@ async function indexTrack(env, track, channelMessageId) {
   let duplicateOf = null;
   if (track.file_unique_id) {
     const existing = await env.DB.prepare(
-      `SELECT source_key FROM tracks
+      `SELECT source_key, hidden_reason FROM tracks
        WHERE file_unique_id = ? AND duplicate_of IS NULL AND source_key != ?`,
     )
       .bind(track.file_unique_id, track.source_key)
       .first();
-    if (existing) duplicateOf = existing.source_key;
+    if (existing?.hidden_reason === 'unavailable' && !track.hidden) {
+      // The canonical post is gone but this copy is live: demote the dead
+      // row first so the unique index lets this one become canonical.
+      await env.DB.prepare(
+        `UPDATE tracks SET hidden = 1, hidden_reason = 'duplicate', duplicate_of = ?
+         WHERE source_key = ?`,
+      ).bind(track.source_key, existing.source_key).run();
+    } else if (existing) duplicateOf = existing.source_key;
   }
 
   try {
@@ -732,7 +854,8 @@ async function indexTrack(env, track, channelMessageId) {
   } catch (err) {
     // Parallel ingest of the same file won the canonical unique index:
     // record this post as its hidden duplicate instead of throwing.
-    if (!track.file_unique_id || duplicateOf) throw err;
+    if (!track.file_unique_id || duplicateOf ||
+        !/unique|constraint/i.test(String(err?.message || err))) throw err;
     const winner = await env.DB.prepare(
       'SELECT source_key FROM tracks WHERE file_unique_id = ? AND duplicate_of IS NULL',
     ).bind(track.file_unique_id).first();
@@ -785,30 +908,52 @@ async function migrateRange(env, source, from, to) {
       chat_id: dumpChat, message_ids: messages.map((m) => m.message_id),
     });
   }
+  await cleanupPending(env).catch(() => {});
+  // Group by normalized title: songs with the same title are ingested one
+  // at a time so a repost inside the same batch is caught as a suspected
+  // duplicate instead of both copies racing past the check in parallel.
+  const groups = new Map();
+  for (const message of messages) {
+    const track = extractTrack(message, 'incoming');
+    const titleNorm = track ? normalizeText(track.title) : '';
+    const key = titleNorm && titleNorm !== 'untitled' ? titleNorm : message;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(message);
+  }
+  const groupList = [...groups.values()];
   let cursor = 0;
   async function worker() {
-    while (cursor < messages.length) {
-      const message = messages[cursor++];
-      try {
-        const originId = message.forward_origin?.message_id;
-        if (!originId) { result.failed++; continue; }
-        const track = extractTrack(message, 'incoming');
-        if (!track) { result.skipped_non_audio++; continue; }
-        const sourceKeys = [
-          ...(originId ? [`${source}:${originId}`] : []),
-          ...sourceIdentities(message),
-        ];
-        const outcome = await ingestCandidate(env, {
-          track, sourceKeys,
-          copyFrom: { chat_id: source, message_id: originId },
-          reply,
-        });
-        if (outcome.status in result) result[outcome.status]++;
-        else result.failed++;
-      } catch (err) {
-        // One bad song must not stall the whole batch.
-        console.error(err);
-        result.failed++;
+    while (cursor < groupList.length) {
+      for (const message of groupList[cursor++]) {
+        try {
+          const originId = message.forward_origin?.message_id;
+          const originChat = message.forward_origin?.chat?.id;
+          if (!originId) { result.failed++; continue; }
+          const track = extractTrack(message, 'incoming');
+          if (!track) { result.skipped_non_audio++; continue; }
+          // A post that is itself a forward reports the ORIGINAL channel
+          // and post id, not this channel's post id. Never fabricate
+          // "<this channel>:<original id>" — that key can collide with a
+          // different real post here. Index under the original identity.
+          const forwardedIn = originChat && String(originChat) !== String(source);
+          const sourceKeys = forwardedIn
+            ? sourceIdentities(message)
+            : [`${source}:${originId}`, ...sourceIdentities(message)];
+          const outcome = await ingestCandidate(env, {
+            track, sourceKeys,
+            copyFrom: forwardedIn
+              ? { chat_id: originChat, message_id: originId }
+              : { chat_id: source, message_id: originId },
+            reply,
+            skipCleanup: true,
+          });
+          if (outcome.status in result) result[outcome.status]++;
+          else result.failed++;
+        } catch (err) {
+          // One bad song must not stall the whole batch.
+          console.error(err);
+          result.failed++;
+        }
       }
     }
   }
@@ -906,7 +1051,13 @@ async function probeLastPostId(env, source) {
   return highest;
 }
 
+const progressEdits = new Map();
 async function updateProgressMessage(env, job) {
+  // Batches finish in seconds; editing the progress message every batch
+  // wastes Telegram API calls. Edit at most every 10s (final edit is separate).
+  const last = progressEdits.get(job.id) || 0;
+  if (job.progress_message_id && Date.now() - last < 10000) return job.progress_message_id;
+  progressEdits.set(job.id, Date.now());
   const text = importProgressText(job);
   if (job.progress_message_id) {
     const edited = await telegram(env, 'editMessageText', {
@@ -941,7 +1092,10 @@ async function rememberChannel(env, chat, addedByOwner = false) {
      VALUES (?, ?, ?, CASE WHEN ? THEN unixepoch() END, unixepoch())
      ON CONFLICT(chat_id) DO UPDATE SET title = COALESCE(excluded.title, channels.title),
        username = COALESCE(excluded.username, channels.username), updated_at = unixepoch(),
-       last_full_scan_at = COALESCE(channels.last_full_scan_at, excluded.last_full_scan_at)`,
+       last_full_scan_at = COALESCE(channels.last_full_scan_at, excluded.last_full_scan_at)
+     WHERE COALESCE(excluded.title, channels.title) IS NOT channels.title
+        OR COALESCE(excluded.username, channels.username) IS NOT channels.username
+        OR (channels.last_full_scan_at IS NULL AND excluded.last_full_scan_at IS NOT NULL)`,
   ).bind(String(chat.id), chat.title || null, chat.username || null,
     addedByOwner ? 1 : 0).run().catch(() => {});
 }
@@ -1076,9 +1230,10 @@ async function processImportBatch(env) {
     const done =
       (job.last_id && to >= job.last_id) ||
       (!job.last_id && from > 1 && emptyBatches >= 2);
-    // Only fail outright when probing found no posts at all; a known
-    // channel whose first posts are deleted just scans on.
-    const nothingWorked = from === 1 && found === 0 && !job.last_id;
+    // An empty first batch is not a dead channel (early posts may all be
+    // deleted, and probing may have failed transiently): an unreadable
+    // channel already takes the result.error path above. Keep scanning.
+    const nothingWorked = false;
 
     await env.DB.prepare(
       `UPDATE channel_imports SET
@@ -1098,8 +1253,16 @@ async function processImportBatch(env) {
       )
       .run();
 
-    const totals = await env.DB.prepare('SELECT * FROM channel_imports WHERE id = ?')
-      .bind(job.id).first();
+    const totals = {
+      ...job,
+      added: job.added + result.added,
+      copied_hidden: job.copied_hidden + result.copied_hidden,
+      awaiting_approval: job.awaiting_approval + result.awaiting_approval,
+      skipped_exact: job.skipped_exact + result.skipped_exact,
+      skipped_non_audio: job.skipped_non_audio + result.skipped_non_audio,
+      failed: job.failed + result.failed,
+      next_id: to + 1,
+    };
     if (nothingWorked) {
       await telegram(env, 'sendMessage', {
         chat_id: env.OWNER_ID,
@@ -1190,6 +1353,9 @@ async function autoRescanDueChannels(env) {
 
 // Rotating verification: songs whose channel post was deleted are hidden.
 async function verifyExistingTracks(env) {
+  // At most once per 6 hours: this used to run every cron minute and write
+  // 50 track rows each time, burning the D1 write quota for nothing.
+  await setBotState(env, 'last_verify', '1', 21600).catch(() => {});
   const channel = await env.DB.prepare(
     'SELECT chat_id FROM channels ORDER BY updated_at LIMIT 1',
   ).first().catch(() => null);
@@ -1219,19 +1385,27 @@ async function verifyExistingTracks(env) {
     });
   }
   const alive = new Set(
-    returned.map((m) => m.forward_origin?.message_id).filter(Boolean),
+    returned.filter((m) => extractTrack(m, 'incoming'))
+      .map((m) => m.forward_origin?.message_id).filter(Boolean),
   );
   // If Telegram omitted forward_origin on returned posts we cannot tell
   // which songs are alive; never mass-hide on missing metadata.
-  if (returned.length && alive.size < returned.length) return rotate();
+  const originCount = returned.filter((m) => m.forward_origin?.message_id).length;
+  if (returned.length && originCount < returned.length) return rotate();
+  const aliveKeys = results
+    .filter((row) => alive.has(row.channel_message_id)).map((row) => row.source_key);
+  if (aliveKeys.length) {
+    await env.DB.prepare(
+      `UPDATE tracks SET updated_at = unixepoch()
+       WHERE source_key IN (${aliveKeys.map(() => '?').join(',')})`,
+    ).bind(...aliveKeys).run().catch(() => {});
+  }
   for (const row of results) {
     if (!alive.has(row.channel_message_id)) {
       await env.DB.prepare(
         "UPDATE tracks SET hidden = 1, hidden_reason = 'unavailable', updated_at = unixepoch() WHERE source_key = ?",
       ).bind(row.source_key).run();
-    } else {
-      await env.DB.prepare('UPDATE tracks SET updated_at = unixepoch() WHERE source_key = ?')
-        .bind(row.source_key).run();
+      await promoteDuplicate(env, row.source_key);
     }
   }
   return rotate();
@@ -1279,7 +1453,27 @@ async function upsertTrack(env, t) {
     .run();
 }
 
-async function listTracks(url, env) {
+// Cheap aggregate ETag: one D1 row read instead of the whole library when
+// the client's copy is still current; Cache-Control lets browsers and the
+// service worker skip the Worker entirely inside the freshness window.
+async function libraryEtag(env, kind) {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), 0) AS mx,
+            COALESCE(SUM(file_size), 0) AS sz,
+            COALESCE(SUM(channel_message_id), 0) AS ids
+     FROM tracks WHERE hidden = 0`,
+  ).first().catch(() => null);
+  return row ? `"${kind}-${row.n}-${row.mx}-${row.sz}-${row.ids}"` : null;
+}
+function notModified(request, etag, maxAge) {
+  if (!etag || request?.headers.get('if-none-match') !== etag) return null;
+  return new Response(null, {
+    status: 304,
+    headers: { etag, 'cache-control': `public, max-age=${maxAge}, stale-while-revalidate=300` },
+  });
+}
+
+async function listTracks(url, env, request) {
   const q = (url.searchParams.get('q') || '').trim();
   // Token search over normalized title/performer (Persian/Arabic variants
   // flattened) plus caption and file name. Every token must match.
@@ -1291,6 +1485,12 @@ async function listTracks(url, env) {
     const like = `%${t}%`;
     return [like, like, like, like];
   });
+  let etag = null;
+  if (!tokens.length) {
+    etag = await libraryEtag(env, 'tracks');
+    const hit = notModified(request, etag, 60);
+    if (hit) return hit;
+  }
   const { results } = await env.DB.prepare(
     `SELECT source_key AS id, title, performer, duration, file_size, mime_type,
             file_name, caption, updated_at, channel_message_id,
@@ -1301,10 +1501,12 @@ async function listTracks(url, env) {
   )
     .bind(...binds)
     .all();
-  return json({ tracks: results });
+  return json({ tracks: results }, 200, etag
+    ? { etag, 'cache-control': 'public, max-age=60, stale-while-revalidate=300' }
+    : { 'cache-control': 'private, max-age=30' });
 }
 
-async function stats(env) {
+async function stats(env, request) {
   const row = await env.DB.prepare(
     `SELECT
        SUM(hidden = 0) AS visible,
@@ -1312,7 +1514,12 @@ async function stats(env) {
        SUM(hidden = 1 AND COALESCE(hidden_reason, '') != 'too_large') AS hidden_other
      FROM tracks`,
   ).first();
-  return json({ visible: row?.visible || 0, hidden_too_large: row?.hidden_too_large || 0, hidden_other: row?.hidden_other || 0 });
+  const etag = `"stats-${row?.visible || 0}-${row?.hidden_too_large || 0}-${row?.hidden_other || 0}"`;
+  const hit = notModified(request, etag, 60);
+  if (hit) return hit;
+  return json(
+    { visible: row?.visible || 0, hidden_too_large: row?.hidden_too_large || 0, hidden_other: row?.hidden_other || 0 },
+    200, { etag, 'cache-control': 'public, max-age=60, stale-while-revalidate=300' });
 }
 
 async function streamTrack(request, env, id, download = false) {
@@ -1321,7 +1528,7 @@ async function streamTrack(request, env, id, download = false) {
   )
     .bind(id)
     .first();
-  if (!track || track.file_size > MAX_STREAM_BYTES) return json({ error: 'not found' }, 404);
+  if (!track || !track.file_size || track.file_size > MAX_STREAM_BYTES) return json({ error: 'not found' }, 404);
   const filename = download
     ? track.file_name || `${track.performer ? track.performer + ' - ' : ''}${track.title}.mp3`
     : null;
@@ -1332,10 +1539,18 @@ async function streamTrack(request, env, id, download = false) {
     )
       .bind(id)
       .run();
+    await promoteDuplicate(env, id);
   }, filename);
 }
 
-async function streamCover(env, id) {
+async function streamCover(request, env, id) {
+  const etag = '"cover:' + id.replace(/"/g, '') + '"';
+  if (request.headers.get('if-none-match') === etag) {
+    return new Response(null, {
+      status: 304,
+      headers: { etag, 'cache-control': 'private, max-age=604800' },
+    });
+  }
   const track = await env.DB.prepare(
     'SELECT thumb_file_id FROM tracks WHERE source_key = ? AND hidden = 0',
   )
@@ -1355,8 +1570,11 @@ async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone, fil
   }
   const file = await telegram(env, 'getFile', { file_id: fileId });
   if (!file.ok || !file.result?.file_path) {
-    if (onGone) await onGone();
-    return json({ error: 'file unavailable' }, 404);
+    // Only a definitive "file is gone" hides the song. A flood limit or
+    // transient Telegram error must not permanently hide a live track.
+    const gone = file.error_code === 400 || file.error_code === 404;
+    if (gone && onGone) await onGone();
+    return json({ error: 'file unavailable' }, gone ? 404 : 502);
   }
   const headers = {};
   const range = request.headers.get('range');
@@ -1371,12 +1589,22 @@ async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone, fil
     return json({ error: 'file unavailable' }, 502);
   }
   if (upstream.status === 404 && onGone) await onGone();
+  if (upstream.status === 416) {
+    const range416 = upstream.headers.get('content-range');
+    return new Response(null, {
+      status: 416,
+      headers: range416 ? { 'content-range': range416 } : {},
+    });
+  }
   if (!upstream.ok && upstream.status !== 206) return json({ error: 'file unavailable' }, 502);
 
   const out = new Headers({
-    'content-type': mimeType || 'application/octet-stream',
+    'content-type': mimeType && /^(audio|image)\//.test(mimeType)
+      ? mimeType : 'application/octet-stream',
     'accept-ranges': 'bytes',
     'cache-control': 'private, max-age=604800',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
     etag,
   });
   if (filename) {
@@ -1443,28 +1671,51 @@ async function verifySettingsToken(env, token) {
   if (!exp || !sig || Number(exp) < Date.now() / 1000) return false;
   return safeEqual(sig, await hmacHex(env.ADMIN_SECRET, exp));
 }
-async function listChannels(env, includeInternal = false) {
+async function listChannels(env, includeInternal = false, request = null) {
+  let etag = null;
+  if (!includeInternal) {
+    const agg = await env.DB.prepare(
+      `SELECT (SELECT COUNT(*) FROM channels) AS cn,
+              (SELECT COALESCE(MAX(updated_at), 0) FROM channels) AS cmx,
+              (SELECT COUNT(*) FROM tracks WHERE hidden = 0) AS tn`,
+    ).first().catch(() => null);
+    if (agg) etag = `"channels-${agg.cn}-${agg.cmx}-${agg.tn}"`;
+    const hit = notModified(request, etag, 60);
+    if (hit) return hit;
+  }
   const { results } = await env.DB.prepare(
     `SELECT c.chat_id, c.title, c.username, c.scan_interval_hours,
-            c.last_scanned_id, c.last_checked_at, c.last_full_scan_at,
-            (SELECT COUNT(*) FROM tracks t WHERE t.hidden = 0
-              AND t.source_key LIKE REPLACE(REPLACE(REPLACE(c.chat_id,'\\','\\\\'),'%','\\%'),'_','\\_') || ':%' ESCAPE '\\') AS songs
-     FROM channels c ORDER BY c.title`,
+            c.last_scanned_id, c.last_checked_at, c.last_full_scan_at, c.updated_at,
+            COALESCE(g.n, 0) AS songs
+     FROM channels c
+     LEFT JOIN (
+       SELECT substr(source_key, 1, instr(source_key, ':') - 1) AS cid, COUNT(*) AS n
+       FROM tracks WHERE hidden = 0 GROUP BY cid
+     ) g ON g.cid = c.chat_id
+     ORDER BY c.title`,
   ).all().catch(() => ({ results: [] }));
   for (const channel of results) {
-    if (includeInternal && !channel.title) {
+    // Backfill a missing title at most once an hour per channel, not on
+    // every Settings poll.
+    if (includeInternal && !channel.title
+        && (channel.updated_at || 0) < Date.now() / 1000 - 3600) {
       const info = await telegram(env, 'getChat', { chat_id: channel.chat_id });
       if (info.ok) {
         channel.title = info.result.title || null;
         channel.username = info.result.username || null;
         await rememberChannel(env, info.result);
+      } else {
+        await env.DB.prepare('UPDATE channels SET updated_at = unixepoch() WHERE chat_id = ?')
+          .bind(channel.chat_id).run().catch(() => {});
       }
     }
   }
   const channels = includeInternal
     ? results
     : results.map(({ chat_id, title, username, songs }) => ({ chat_id, title, username, songs }));
-  return json({ channels });
+  return json({ channels }, 200, etag
+    ? { etag, 'cache-control': 'public, max-age=60, stale-while-revalidate=300' }
+    : { 'cache-control': 'private, no-store' });
 }
 async function adminImports(env) {
   const { results } = await env.DB.prepare(
@@ -1473,7 +1724,16 @@ async function adminImports(env) {
   const statsRow = await env.DB.prepare(
     'SELECT SUM(hidden = 0) AS visible, SUM(hidden = 1) AS hidden FROM tracks',
   ).first();
+  const { results: approvals } = await env.DB.prepare(
+    `SELECT p.id, p.title, p.performer, p.duration, p.file_size, p.from_chat_id,
+            t.title AS existing_title, t.performer AS existing_performer,
+            t.duration AS existing_duration, t.file_size AS existing_size
+     FROM pending_ingests p
+     LEFT JOIN tracks t ON t.source_key = p.suspected_of
+     WHERE p.status = 'awaiting_approval' AND p.expires_at > unixepoch() ORDER BY p.expires_at`,
+  ).all().catch(() => ({ results: [] }));
   return json({
+    approvals,
     imports: results.map((job) => ({
       source: job.source_chat_id, status: job.status,
       scanned: jobScanned(job), last_id: job.last_id,
@@ -1485,7 +1745,7 @@ async function adminImports(env) {
     })),
     library: { visible: statsRow?.visible || 0, hidden: statsRow?.hidden || 0 },
     channels: (await (await listChannels(env, true)).json()).channels,
-  });
+  }, 200, { 'cache-control': 'private, no-store' });
 }
 
 async function safeEqual(a, b) {
@@ -1504,11 +1764,12 @@ function html(body, status = 200) {
     status,
     headers: {
       'content-type': 'text/html; charset=utf-8',
-      'cache-control': 'no-cache',
+      'cache-control': 'public, max-age=60, stale-while-revalidate=86400',
       'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
       'content-security-policy':
-        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'",
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'",
     },
   });
 }
@@ -1517,9 +1778,13 @@ function escapeLike(value) {
   return String(value).replace(/[%_\\]/g, '\\$&');
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'x-content-type-options': 'nosniff' },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+      ...extraHeaders,
+    },
   });
 }

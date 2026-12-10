@@ -107,3 +107,9 @@ CREATE INDEX IF NOT EXISTS idx_imports_source_status
   ON channel_imports (source_chat_id, status);
 CREATE INDEX IF NOT EXISTS idx_tracks_title_norm
   ON tracks (title_norm);
+CREATE INDEX IF NOT EXISTS idx_tracks_duplicate_of
+  ON tracks (duplicate_of) WHERE duplicate_of IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bot_messages_delete_at
+  ON bot_messages (delete_at);
+CREATE INDEX IF NOT EXISTS idx_imports_status_created
+  ON channel_imports (status, created_at);

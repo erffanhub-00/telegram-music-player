@@ -28,7 +28,8 @@ export function extractTrack(message, sourceKey) {
   const audio = message.audio || (isAudioDocument(message.document) ? message.document : null);
   if (!audio || !audio.file_id) return null;
 
-  const fileSize = typeof audio.file_size === 'number' ? audio.file_size : null;
+  const fileSize = Number.isFinite(audio.file_size) && audio.file_size >= 0
+    ? audio.file_size : null;
   const tooLarge = fileSize === null || fileSize > MAX_STREAM_BYTES;
 
   return {
@@ -36,11 +37,15 @@ export function extractTrack(message, sourceKey) {
     channel_message_id: message.message_id ?? null,
     file_id: audio.file_id,
     file_unique_id: audio.file_unique_id || null,
-    title: audio.title || titleFromFileName(audio.file_name) || 'Untitled',
-    performer: audio.performer || null,
-    duration: typeof audio.duration === 'number' ? audio.duration : null,
+    title: (typeof audio.title === 'string' && audio.title.trim())
+      || titleFromFileName(audio.file_name) || 'Untitled',
+    performer: (typeof audio.performer === 'string' && audio.performer.trim()) || null,
+    duration: Number.isFinite(audio.duration) && audio.duration >= 0 ? audio.duration : null,
     file_size: fileSize,
-    mime_type: audio.mime_type || 'audio/mpeg',
+    // Never trust a document's declared type: an .mp3-named file claiming
+    // text/html would otherwise be streamed as HTML from the player origin.
+    mime_type: typeof audio.mime_type === 'string' && audio.mime_type.startsWith('audio/')
+      ? audio.mime_type : 'audio/mpeg',
     file_name: audio.file_name || null,
     caption: message.caption || null,
     thumb_file_id: audio.thumbnail?.file_id || audio.thumb?.file_id || null,
@@ -60,12 +65,12 @@ export function channelSourceKey(message) {
 export function parseTelegramPostLink(text) {
   if (!text) return null;
   const match = String(text).match(
-    /(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:c\/(\d+)|([A-Za-z][A-Za-z0-9_]{4,}))\/(\d+)/,
+    /(?:^|[^A-Za-z0-9_.])(?:https?:\/\/)?(?:t\.me|telegram\.me)\/(?:s\/)?(?:c\/(\d+)|([A-Za-z][A-Za-z0-9_]{4,}))\/(\d+)/,
   );
   if (!match) return null;
   const [, privateId, username, messageId] = match;
   return {
-    chat_id: privateId ? `-100${privateId}` : `@${username}`,
+    chat_id: privateId ? `-100${privateId}` : `@${username.toLowerCase()}`,
     message_id: Number(messageId),
   };
 }
@@ -80,7 +85,7 @@ export function normalizeText(value) {
   if (!value) return '';
   return String(value)
     .toLowerCase()
-    .replace(/ي/g, 'ی')
+    .replace(/[يى]/g, 'ی')
     .replace(/ك/g, 'ک')
     .replace(/ة/g, 'ه')
     .replace(/[ً-ٰٟـ]/g, '')
@@ -110,7 +115,7 @@ export function similarityScore(a, b) {
   const titleB = normalizeText(b.title);
   const performerA = normalizeText(a.performer);
   const performerB = normalizeText(b.performer);
-  const sameTitle = titleA && titleA === titleB;
+  const sameTitle = titleA && titleA === titleB && titleA !== 'untitled';
   const samePerformer = performerA && performerA === performerB;
   const durationDiff =
     typeof a.duration === 'number' && typeof b.duration === 'number'
@@ -125,7 +130,7 @@ export function similarityScore(a, b) {
   if (sameTitle && samePerformer && sameDuration) return 100;
   if (sameTitle && sameDuration) return 85;
   if (sameTitle && samePerformer) return 75;
-  if (tokenOverlap(titleA, titleB) >= 0.8 && sameDuration && sameSize) return 80;
+  if (titleA !== 'untitled' && tokenOverlap(titleA, titleB) >= 0.8 && sameDuration && sameSize) return 80;
   if (sameTitle) return 60;
   return 0;
 }

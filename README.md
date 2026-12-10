@@ -5,6 +5,9 @@
 > [فارسی](README_fa.md)
 >
 > **Live site:** https://telegram-music-player.erffanhub.workers.dev
+>
+> **Get your own:** [@music_player_installer_bot](https://t.me/music_player_installer_bot)
+> builds a personal player for you on your own Cloudflare account.
 
 Make the bot an admin in a channel and its songs appear in the player,
 indexed in place — nothing is copied or forwarded between channels. No
@@ -36,6 +39,9 @@ a Cloudflare Worker serves the player, and D1 stores only song metadata.
   scan new songs / full rescan, import history, and duplicate decisions.
   Channel management opens from the private link the bot sends for
   `/settings` (valid 24 hours, once per device).
+- **Frugal by design** — idle cron minutes cost one cheap D1 read and no
+  writes, API responses carry ETag/Cache-Control, and the player polls
+  Settings only while it is open and visible, so free-plan limits fill slowly.
 - **Installable PWA** — add it to the home screen and use it like an app.
 - **Auto-resume** — the player remembers the song and position and resumes
   where you left off; if the browser blocks autoplay, a resume button and
@@ -80,7 +86,30 @@ Duplicates are checked in layers, before anything is indexed:
 
 You need a Telegram bot and a free Cloudflare account.
 
-### One-command installer (recommended)
+### Installer bot (recommended, no computer needed)
+
+The live installer bot [@music_player_installer_bot](https://t.me/music_player_installer_bot) builds everything for you inside Telegram: send it
+your bot token, your Cloudflare Account ID, and a Cloudflare API token
+(Workers Scripts Edit + D1 Edit), and it creates the D1 database,
+deploys the Worker on your account, sets the secrets and cron, and
+registers the webhook. Automatic updates are mandatory for everyone:
+it keeps your Cloudflare token AES-GCM encrypted and redeploys your
+player automatically whenever a new version lands on GitHub
+(`/update` updates on demand). Token messages are deleted from the chat,
+and your bot token is never stored after setup.
+
+Every user is fully separate: their own bot, Worker, and database on
+their own Cloudflare account — nothing runs on the operator's account
+except the installer bot itself. The installer code lives in
+[`installer/`](installer/) if you want to run your own.
+Databases never mix: the installer keeps only clean user info
+(`installer_users`: Telegram ID, username, first name, player URL,
+install/update times) in its own D1 named
+`telegram-music-player-installer` on the operator's account, while each
+user's songs live in a separate `telegram-music-player` D1 on that
+user's own Cloudflare account.
+
+### One-command installer script
 
 Create a bot with [@BotFather](https://t.me/BotFather), clone this repo,
 then run the installer. It asks for your bot token and Telegram ID and
@@ -92,28 +121,6 @@ does everything else: D1 database, secrets, deploy, and webhook.
 ```
 
 Then add the bot as admin in your channel and send `/setup` to it.
-
-### Installer bot (no computer needed)
-
-An installer bot can build everything for you inside Telegram: send it
-your bot token, your Cloudflare Account ID, and a Cloudflare API token
-(Workers Scripts Edit + D1 Edit), and it creates the D1 database,
-deploys the Worker on your account, sets the secrets and cron, and
-registers the webhook. Automatic updates are mandatory for everyone:
-it keeps your Cloudflare token AES-GCM encrypted and redeploys your
-player automatically whenever a new version lands on GitHub
-(`/update` updates on demand). Token messages are deleted from the chat,
-and your bot token is never stored after setup.
-
-The installer itself lives in [`installer/`](installer/) — deploy it
-once (its own bot from BotFather, a D1 database, and the `BOT_TOKEN`,
-`WEBHOOK_SECRET`, and `INSTALLER_KEY` secrets) and anyone can use it.
-Databases never mix: the installer keeps only clean user info
-(`installer_users`: Telegram ID, username, first name, player URL,
-install/update times) in its own D1 named
-`telegram-music-player-installer` on the operator's account, while each
-user's songs live in a separate `telegram-music-player` D1 on that
-user's own Cloudflare account.
 
 ### Manual setup
 

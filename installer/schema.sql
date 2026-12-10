@@ -6,6 +6,9 @@
 -- Tokens are stored only AES-GCM encrypted (INSTALLER_KEY secret): the
 -- user's bot token only during setup; the Cloudflare token is always kept
 -- because automatic updates are mandatory for every installed player.
+-- New setup/update credentials are staged in pending_* and committed over
+-- cf_* only after a successful deploy, so a failed reinstall never breaks
+-- an installed player's mandatory auto-updates.
 CREATE TABLE IF NOT EXISTS installer_users (
   user_id TEXT PRIMARY KEY,
   chat_id TEXT,
@@ -16,10 +19,13 @@ CREATE TABLE IF NOT EXISTS installer_users (
   bot_username TEXT,
   cf_account_id TEXT,
   cf_token_enc TEXT,
+  pending_cf_account_id TEXT,
+  pending_cf_token_enc TEXT,
   auto_update INTEGER NOT NULL DEFAULT 1, -- always 1: updates are mandatory
   worker_name TEXT,
   player_url TEXT,
   deployed_sha TEXT,
+  update_failed_sha TEXT, -- last version whose auto-update failure was reported
   installed_at INTEGER,
   last_update_at INTEGER,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())

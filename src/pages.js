@@ -341,11 +341,18 @@ function norm(s) {
 function byId(id) { return allTracks.find(function (t) { return t.id === id; }); }
 function isFav(id) { return favorites.includes(id); }
 
-async function load() {
-  fetch('/api/channels').then(function (r) { return r.json(); })
+var loadInFlight = null;
+function load(force) {
+  if (loadInFlight && !force) return loadInFlight;
+  loadInFlight = doLoad(force).finally(function () { loadInFlight = null; });
+  return loadInFlight;
+}
+async function doLoad(force) {
+  var opts = force ? { cache: 'no-store' } : undefined;
+  fetch('/api/channels', opts).then(function (r) { return r.json(); })
     .then(function (d) { channels = d.channels || []; renderViews(); }).catch(function () {});
   var res;
-  try { res = await fetch('/api/tracks'); } catch (e) { res = null; }
+  try { res = await fetch('/api/tracks', opts); } catch (e) { res = null; }
   if (!res || !res.ok) { listEl.innerHTML = '<p class="empty">Could not load songs.</p>'; return; }
   allTracks = (await res.json()).tracks;
   var totalSec = allTracks.reduce(function (a, t) { return a + (t.duration || 0); }, 0);
@@ -366,7 +373,12 @@ function savePlayback() {
 async function restorePlayback() {
   var saved = store.get('playback', null);
   if (!saved || !byId(saved.id) || currentId) return;
-  await playTrack(saved.id, saved.order && saved.order.length ? saved.order : undefined, saved.playing);
+  var order = Array.isArray(saved.order)
+    ? saved.order.filter(function (id) { return byId(id); }) : [];
+  userPaused = !saved.playing;
+  // Load paused and seek first, so playback does not start at 0:00 and a
+  // stray timeupdate cannot overwrite the saved position before the seek.
+  await playTrack(saved.id, order.length ? order : undefined, false);
   var seekTo = function () { try { audio.currentTime = saved.time || 0; } catch (e) {} };
   if (audio.readyState >= 1) seekTo();
   else audio.addEventListener('loadedmetadata', seekTo, { once: true });
@@ -580,7 +592,13 @@ var hiddenIds = store.get('hiddenIds', []);
 if (!Array.isArray(hiddenIds)) hiddenIds = [];
 function deleteSong(id) {
   if (!confirm('Delete this song from the player?')) return;
+  function purgeCache() {
+    if (window.caches) caches.open('songs-v1')
+      .then(function (c) { return c.delete('/stream/' + encodeURIComponent(id)); })
+      .catch(function () {});
+  }
   function hideLocally(message) {
+    purgeCache();
     if (!hiddenIds.includes(id)) { hiddenIds.push(id); store.set('hiddenIds', hiddenIds); }
     render();
     if (message) alert(message);
@@ -592,7 +610,8 @@ function deleteSong(id) {
     headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: id }),
   }).then(function (r) {
-    if (r.ok) return load();
+    if (r.ok) { purgeCache(); return load(true); }
+    if (r.status === 401) localStorage.removeItem('settingsToken');
     // Expired/invalid settings token: hide here and say so, instead of
     // silently leaving the song in the list.
     hideLocally('Settings link expired, so the song was only hidden on this device. ' +
@@ -629,7 +648,8 @@ async function fillSongCache(id, url) {
 }
 async function playTrack(id, order, autoplay) {
   var t = byId(id);
-  if (!t) return;
+  if (!t) return false;
+  if (autoplay !== false) userPaused = false;
   currentId = id;
   if (order) playOrder = order;
   var url = '/stream/' + encodeURIComponent(id);
@@ -640,7 +660,7 @@ async function playTrack(id, order, autoplay) {
     if (hit) src = URL.createObjectURL(await hit.blob());
     else fillSongCache(id, url);
   } catch (e) {}
-  if (currentId !== id) return;
+  if (currentId !== id) return false;
   if (window.__blobUrl) URL.revokeObjectURL(window.__blobUrl);
   window.__blobUrl = src.startsWith('blob:') ? src : null;
   audio.src = src;
@@ -664,6 +684,7 @@ async function playTrack(id, order, autoplay) {
   }
   syncNowFav();
   render();
+  return true;
 }
 function syncNowFav() {
   var b = document.getElementById('nowFav');
@@ -671,8 +692,17 @@ function syncNowFav() {
   b.querySelector('use').setAttribute('href', currentId && isFav(currentId) ? '#i-heart-fill' : '#i-heart');
 }
 
+async function playFromQueue() {
+  while (queue.length) {
+    if (await playTrack(queue.shift())) { renderQueue(); return true; }
+  }
+  renderQueue();
+  return false;
+}
 function step(dir) {
-  if (dir > 0 && queue.length) return playTrack(queue.shift());
+  if (dir > 0 && queue.length) {
+    return playFromQueue().then(function (ok) { if (!ok) step(1); });
+  }
   var order = playOrder.length ? playOrder : viewTracks.map(function (t) { return t.id; });
   if (!order.length) return;
   if (shuffle && order.length > 1) {
@@ -791,7 +821,8 @@ document.getElementById('speed').addEventListener('click', function (e) {
   e.currentTarget.textContent = speeds[speedIdx] + '×';
 });
 var volume = document.getElementById('volume');
-volume.value = store.get('volume', 1);
+var savedVolume = Number(store.get('volume', 1));
+volume.value = isFinite(savedVolume) ? Math.min(1, Math.max(0, savedVolume)) : 1;
 audio.volume = Number(volume.value);
 volume.addEventListener('input', function () {
   audio.volume = Number(volume.value);
@@ -811,7 +842,10 @@ audio.addEventListener('pause', function () {
 });
 audio.addEventListener('ended', function () {
   if (repeatMode === 2) { audio.currentTime = 0; audio.play(); return; }
-  if (queue.length) return playTrack(queue.shift());
+  if (queue.length) {
+    playFromQueue().then(function (ok) { if (!ok) step(1); });
+    return;
+  }
   var order = playOrder.length ? playOrder : viewTracks.map(function (t) { return t.id; });
   var i = order.indexOf(currentId);
   if (repeatMode === 0 && i === order.length - 1 && !shuffle) { userPaused = true; savePlayback(); return; }
@@ -1065,7 +1099,8 @@ load();
       html += '<div class="chanrow"><div class="meta"><b dir="auto">' +
         esc(c.title || c.username || 'Channel') + '</b>' +
         '<div class="sub">' + (c.songs || 0) + ' songs · last checked ' + esc(last) +
-        ' · full scan daily</div></div>' +
+        (Number(c.scan_interval_hours) ? ' · full scan daily' : ' · auto-scan off') +
+        '</div></div>' +
         (job ? '<span class="badge live">Scanning ' + (job.percent === null ? '' : job.percent + '%') + '</span>' : '') +
         '</div>';
       if (job) {
@@ -1107,32 +1142,33 @@ load();
     function post(path, body) {
       return fetch(path, { method: 'POST', headers: headers(), body: JSON.stringify(body) })
         .then(function (r) { return r.json(); })
-        .then(function (d) { msg(d.message || d.error || ''); refresh(); load(); })
+        .then(function (d) { msg(d.message || d.error || ''); refresh(); load(true); })
         .catch(function () { msg('Request failed.'); });
     }
-    document.querySelectorAll('[data-add],[data-skip]').forEach(function (b) {
+    document.getElementById('importsList')
+      .querySelectorAll('[data-add],[data-skip]').forEach(function (b) {
       b.addEventListener('click', function () {
         post('/api/admin/decide', { id: b.dataset.add || b.dataset.skip,
           action: b.dataset.add ? 'add' : 'skip' });
       });
     });
-    document.querySelectorAll('[data-rescan]').forEach(function (b) {
+    document.getElementById('importsList').querySelectorAll('[data-rescan]').forEach(function (b) {
       b.addEventListener('click', function () {
         post('/api/admin/add-channel', { channel: b.dataset.rescan });
       });
     });
-    document.querySelectorAll('[data-full]').forEach(function (b) {
+    document.getElementById('importsList').querySelectorAll('[data-full]').forEach(function (b) {
       b.addEventListener('click', function () {
         post('/api/admin/add-channel', { channel: b.dataset.full, full: true });
       });
     });
-    document.querySelectorAll('[data-interval]').forEach(function (sel) {
+    document.getElementById('importsList').querySelectorAll('[data-interval]').forEach(function (sel) {
       sel.addEventListener('change', function () {
         post('/api/admin/channel-settings',
           { channel: sel.dataset.interval, interval_hours: Number(sel.value) });
       });
     });
-    document.querySelectorAll('[data-remove]').forEach(function (b) {
+    document.getElementById('importsList').querySelectorAll('[data-remove]').forEach(function (b) {
       b.addEventListener('click', function () {
         if (!confirm('Remove this channel and its songs from the player?')) return;
         post('/api/admin/remove-channel', { channel: b.dataset.remove });
@@ -1141,27 +1177,39 @@ load();
   }
   function refresh() {
     var active = document.activeElement;
-    if (active && panel.contains(active) && /SELECT|INPUT/.test(active.tagName)) return;
+    if (active && panel.contains(active) && /SELECT|INPUT/.test(active.tagName)) {
+      scheduleRefresh(10000); return;
+    }
     if (!token) {
       document.getElementById('importsList').innerHTML =
         '<div class="card"><h3>Channels</h3><div class="meta">Open the bot /settings link once on this device to manage channels.</div></div>';
         return;
     }
-    Promise.all([
-      fetch('/api/admin/imports', { headers: headers() })
-        .then(function (r) { if (!r.ok) { var e = new Error('locked'); e.status = r.status; throw e; } return r.json(); }),
-      fetch('/api/admin/approvals', { headers: headers() })
-        .then(function (r) { return r.ok ? r.json() : { approvals: [] }; }),
-    ]).then(function (parts) {
-      parts[0].approvals = parts[1].approvals || [];
-      renderImports(parts[0]);
-    })
+    fetch('/api/admin/imports', { headers: headers() })
+      .then(function (r) { if (!r.ok) { var e = new Error('locked'); e.status = r.status; throw e; } return r.json(); })
+      .then(function (data) {
+        renderImports(data);
+        scheduleRefresh(data.imports.some(function (j) { return j.status === 'active'; }) ? 10000 : 60000);
+      })
       .catch(function (err) {
         if (err && err.status === 401) { token = ''; localStorage.removeItem('settingsToken'); }
         document.getElementById('importsList').innerHTML =
           '<div class="card"><h3>Channels</h3><div class="meta">Channel management link expired. Send /settings to the bot for a new one.</div></div>';
+        scheduleRefresh(60000);
       });
   }
+  var settingsOpen = false;
+  function scheduleRefresh(ms) {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!settingsOpen) return;
+    timer = setTimeout(function () {
+      // No polling while the tab is hidden; visibilitychange resumes it.
+      if (!document.hidden) refresh();
+    }, ms);
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && settingsOpen) refresh();
+  });
   function showTab(name) {
     panel.style.display = name === 'settings' ? 'block' : 'none';
     document.getElementById('cacheTab').style.display = name === 'cache' ? 'block' : 'none';
@@ -1169,8 +1217,9 @@ load();
     document.getElementById('tabPlayer').classList.toggle('on', name === 'player');
     document.getElementById('tabCache').classList.toggle('on', name === 'cache');
     document.getElementById('tabSettings').classList.toggle('on', name === 'settings');
-    if (timer) { clearInterval(timer); timer = null; }
-    if (name === 'settings') { refresh(); timer = setInterval(refresh, 5000); }
+    settingsOpen = name === 'settings';
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (settingsOpen) refresh();
     if (name === 'cache') renderCache();
   }
   document.getElementById('tabPlayer').addEventListener('click', function () { showTab('player'); });
@@ -1217,7 +1266,7 @@ export const MANIFEST = JSON.stringify({
 });
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#00c2a8"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><path d="M208 352V160l144-32v176" fill="none" stroke="#fff" stroke-width="32" stroke-linejoin="round"/><circle cx="168" cy="352" r="48" fill="#fff"/><circle cx="312" cy="304" r="48" fill="#fff"/></svg>`;
 export const SERVICE_WORKER = `
-const SHELL = 'app-shell-v4';
+const SHELL = 'app-shell-v5';
 const SONGS = 'songs-v1';
 async function songCacheEnabled() {
   try {
@@ -1267,14 +1316,26 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   if (url.pathname === '/api/tracks' || url.pathname === '/api/channels') {
-    e.respondWith(fetch(e.request).then((res) => {
-      if (res.ok) {
-        const copy = res.clone();
-        caches.open(SHELL).then((c) => c.put(e.request, copy));
+    e.respondWith((async () => {
+      const cache = await caches.open(SHELL);
+      const hit = await cache.match(e.request);
+      const fresh = hit && Date.now() - Number(hit.headers.get('x-cached-at') || 0) < 60000;
+      if (fresh && e.request.cache !== 'no-store' && e.request.cache !== 'reload') return hit;
+      try {
+        const res = await fetch(e.request);
+        if (res.ok) {
+          const headers = new Headers(res.headers);
+          headers.set('x-cached-at', String(Date.now()));
+          const copy = new Response(await res.clone().arrayBuffer(),
+            { status: res.status, headers });
+          e.waitUntil(cache.put(e.request, copy).catch(() => {}));
+        }
+        return res;
+      } catch (err) {
+        return hit || new Response(JSON.stringify({ error: 'offline' }),
+          { status: 503, headers: { 'content-type': 'application/json' } });
       }
-      return res;
-    }).catch(async () => (await caches.match(e.request)) ||
-      new Response(JSON.stringify({ error: 'offline' }), { status: 503, headers: { 'content-type': 'application/json' } })));
+    })());
     return;
   }
   e.respondWith(fetch(e.request).catch(async () =>

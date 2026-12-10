@@ -151,3 +151,28 @@ test('finds the latest post id in a channel preview page', () => {
   assert.equal(parseLatestPostId(html, 'musicchan'), 57);
   assert.equal(parseLatestPostId(html, 'missingchan'), null);
 });
+
+test('document claiming a non-audio type is not streamed as that type', () => {
+  const track = extractTrack({
+    message_id: 8, chat: { id: -100123 },
+    document: {
+      file_id: 'f', file_unique_id: 'u', file_size: 1000,
+      mime_type: 'text/html', file_name: 'song.mp3',
+    },
+  }, '-100123:8');
+  assert.equal(track.mime_type, 'audio/mpeg');
+});
+
+test('untitled songs are not suspected duplicates of each other', () => {
+  const a = { title: 'Untitled', performer: null, duration: 200, file_size: 5_000_000 };
+  const b = { title: 'Untitled', performer: null, duration: 200, file_size: 5_000_000 };
+  assert.ok(similarityScore(a, b) < SUSPECTED_THRESHOLD);
+});
+
+test('parses preview post links and lowercases the username', () => {
+  assert.deepEqual(parseTelegramPostLink('https://t.me/s/MusicChan/77'), {
+    chat_id: '@musicchan',
+    message_id: 77,
+  });
+  assert.equal(parseTelegramPostLink('https://nott.me/musicchan/77'), null);
+});
