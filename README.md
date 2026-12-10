@@ -2,7 +2,9 @@
 
 **Turn your Telegram channels into a web music player.**
 
-[فارسی](README_fa.md)
+> [فارسی](README_fa.md)
+>
+> **Live site:** https://telegram-music-player.erffanhub.workers.dev
 
 Make the bot an admin in a channel and its songs appear in the player,
 indexed in place — nothing is copied or forwarded. No MTProto session, no
@@ -114,3 +116,11 @@ Plain JavaScript, no dependencies: `src/worker.js` (bot, API, streaming),
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## Me
+[![Telegram](https://img.shields.io/badge/Telegram-erffan__hub-blue?style=for-the-badge&logo=telegram)](https://t.me/erffan_hub)
+[![Twitter](https://img.shields.io/badge/Twitter-@Erffanhub__00-000000?style=for-the-badge&logo=x&logoColor=white)](https://x.com/Erffanhub_00)
+[![Gist](https://img.shields.io/badge/Gist-Profile-000000?style=for-the-badge&logo=github)](https://gist.github.com/erffanhub-00)
+[![Github](https://img.shields.io/badge/Github-Profile-000000?style=for-the-badge&logo=github)](https://github.com/erffanhub-00)

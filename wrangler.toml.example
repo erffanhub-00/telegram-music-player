@@ -12,17 +12,13 @@ database_name = "telegram-music-player"
 database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
 [vars]
-# Numeric id of your new music channel, e.g. -1001234567890.
-# The bot copies songs into this channel and only this channel is indexed.
-TARGET_CHANNEL_ID = ""
-# Your numeric Telegram user id. Only you can feed songs to the bot.
+# Your numeric Telegram user id. Only you can feed songs to the bot and
+# manage channels. Make the bot admin in each channel it should index;
+# songs are indexed in place, never copied between channels.
 OWNER_ID = ""
 # Private chat/group id used briefly to inspect link posts and during
-# backfill scans. Leave empty to use the owner's private chat with the bot.
+# channel scans. Leave empty to use the owner's private chat with the bot.
 DUMP_CHAT_ID = ""
-# Set to "1" to auto-delete exact-duplicate posts made directly in the
-# channel (bot needs delete permission). Default: only hidden in player.
-DELETE_DUPLICATES = ""
 
 # Secrets are set with `wrangler secret put`, never written here:
 #   BOT_TOKEN, WEBHOOK_SECRET, ADMIN_SECRET
