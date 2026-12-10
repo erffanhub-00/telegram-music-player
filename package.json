@@ -2,7 +2,7 @@
   "name": "telegram-music-player",
   "private": true,
   "scripts": {
-    "check": "node --check src/worker.js && node --check src/tracks.js && node --check src/pages.js",
+    "check": "node --check src/worker.js && node --check src/tracks.js && node --check src/pages.js && node -e \"import('./src/pages.js').then(m=>{const s=m.PLAYER_HTML.match(/<script>([\\s\\S]*)<\\/script>/)[1];new Function(s);console.log('inline ok')})\"",
     "test": "node --test",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev"

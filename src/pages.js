@@ -978,7 +978,7 @@ load();
   function refresh() {
     if (!token) {
       document.getElementById('importsList').innerHTML =
-        '<div class="card"><h3>Channels</h3><div class="meta">Open the bot's /settings link once on this device to manage channels.</div></div>';
+        '<div class="card"><h3>Channels</h3><div class="meta">Open the bot /settings link once on this device to manage channels.</div></div>';
       renderStorage();
       return;
     }
