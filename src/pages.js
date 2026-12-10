@@ -126,12 +126,13 @@ const STYLE = `
   }
   .sheet-card h2 { font-size: 16px; margin: 0 0 6px; }
   .sheet-card .sub { margin-bottom: 12px; white-space: normal; }
-  .sheet button.row {
+  .sheet button.row, .sheet a.row {
     display: flex; width: 100%; align-items: center; gap: 10px; text-align: start;
     background: transparent; border: 0; color: inherit; font: inherit;
     padding: 12px 8px; border-radius: 12px; cursor: pointer;
   }
-  .sheet button.row:hover { background: var(--surface2); }
+  .sheet button.row:hover, .sheet a.row:hover { background: var(--surface2); }
+  .sheet a.row { text-decoration: none; }
   .sheet input[type=text] {
     width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
     background: var(--bg); color: inherit; font: inherit; font-size: 16px;
@@ -159,13 +160,17 @@ const ICONS = `
   <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol>
   <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 5h5v5M19 5l-7 7M19 14v5H5V5h5"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M9 7V5h6v2m-8 0 1 13h8l1-13"/></symbol>
 </svg>`;
 
 export const PLAYER_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Music Player</title><style>${STYLE}</style></head>
+<title>Music Player</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ff3b5c'/%3E%3Cstop offset='1' stop-color='%23ff7a59'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M26 44V20l18-4v22' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3Ccircle cx='21' cy='44' r='6' fill='white'/%3E%3Ccircle cx='39' cy='38' r='6' fill='white'/%3E%3C/svg%3E">
+<style>${STYLE}</style></head>
 <body>${ICONS}<main>
 <header><h1>My Music<span class="dot">.</span></h1><span class="stats" id="stats"></span></header>
 
@@ -306,6 +311,13 @@ function currentViewTracks() {
 function coverHtml(t, cls) {
   if (t.has_cover) return '<img class="' + cls + '" loading="lazy" src="/cover/' + encodeURIComponent(t.id) + '" alt="">';
   return '<div class="' + cls + '">' + esc(String(t.title || '♪').trim().charAt(0) || '♪') + '</div>';
+}
+function channelLink(t) {
+  var m = String(t.id).match(/^-100(\d+):(\d+)$/);
+  if (m) return 'https://t.me/c/' + m[1] + '/' + m[2];
+  m = String(t.id).match(/^@([A-Za-z0-9_]+):(\d+)$/);
+  if (m) return 'https://t.me/' + m[1] + '/' + m[2];
+  return null;
 }
 function infoLine(t) {
   return [fmt(t.duration), fmtSize(t.file_size), fmtFormat(t)].filter(Boolean).join(' · ');
@@ -469,6 +481,10 @@ function openAddSheet(id) {
   sheetCard.innerHTML =
     '<h2 dir="auto">' + esc(t.title) + '</h2><div class="sub" dir="auto">' + esc(t.performer || '') + ' · ' + esc(infoLine(t)) + '</div>' +
     '<button class="row" id="sheetQueue"><svg width="18" height="18"><use href="#i-list"/></svg> Play next (queue)</button>' +
+    '<a class="row" href="/download/' + encodeURIComponent(id) + '"><svg width="18" height="18"><use href="#i-download"/></svg> Download song</a>' +
+    (channelLink(t)
+      ? '<a class="row" href="' + channelLink(t) + '" target="_blank" rel="noopener"><svg width="18" height="18"><use href="#i-external"/></svg> View in Telegram channel</a>'
+      : '') +
     names.map(function (name) {
       var has = playlists[name].includes(id);
       return '<button class="row" data-pl="' + esc(name) + '">' +

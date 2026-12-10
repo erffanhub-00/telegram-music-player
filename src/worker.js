@@ -46,6 +46,8 @@ export default {
 
       const streamMatch = url.pathname.match(/^\/stream\/(.+)$/);
       if (streamMatch) return streamTrack(request, env, decodeURIComponent(streamMatch[1]));
+      const downloadMatch = url.pathname.match(/^\/download\/(.+)$/);
+      if (downloadMatch) return streamTrack(request, env, decodeURIComponent(downloadMatch[1]), true);
       const coverMatch = url.pathname.match(/^\/cover\/(.+)$/);
       if (coverMatch) return streamCover(env, decodeURIComponent(coverMatch[1]));
 
@@ -636,13 +638,9 @@ async function startChannelImport(env, arg, reply) {
     const preview = await fetch(`https://t.me/s/${channel.username}`).catch(() => null);
     if (preview?.ok) lastId = parseLatestPostId(await preview.text(), channel.username);
   }
-  if (!lastId) {
-    return reply(
-      'I could not find the last post of that channel. ' +
-        'Send the channel ID with the last post number, like -1001234567890 500, ' +
-        'or send me a link to its latest post.',
-    );
-  }
+  // Unknown last post (private channel given by raw id): last_id 0 means
+  // scan in batches until two empty batches in a row mark the end.
+  if (!lastId) lastId = 0;
 
   const existing = await env.DB.prepare(
     "SELECT id, next_id, last_id FROM channel_imports WHERE source_chat_id = ? AND status = 'active'",
@@ -651,7 +649,8 @@ async function startChannelImport(env, arg, reply) {
     .first();
   if (existing) {
     return reply(
-      `Already importing ${channel.chat_id}: at post ${existing.next_id} of ${existing.last_id}.`,
+      `Already importing ${channel.chat_id}: at post ${existing.next_id}` +
+        (existing.last_id ? ` of ${existing.last_id}.` : '.'),
     );
   }
 
@@ -662,7 +661,8 @@ async function startChannelImport(env, arg, reply) {
     .bind(randomId(), String(channel.chat_id), lastId)
     .run();
   return reply(
-    `Import started for ${channel.chat_id}: scanning ${lastId} posts in batches. ` +
+    `Import started for ${channel.chat_id}: ` +
+      (lastId ? `scanning ${lastId} posts in batches. ` : 'scanning all posts in batches until the end. ') +
       'Songs will appear in your channel and the player; suspected duplicates will ask for your approval. ' +
       'If nothing arrives, add this bot as admin in that channel.',
   );
@@ -676,9 +676,15 @@ async function processImportBatch(env) {
   if (!job) return;
 
   const from = job.next_id;
-  const to = Math.min(job.last_id, from + 49);
+  const to = job.last_id ? Math.min(job.last_id, from + 49) : from + 49;
   const result = await migrateRange(env, job.source_chat_id, from, to);
-  const done = to >= job.last_id;
+  const found =
+    result.added + result.copied_hidden + result.awaiting_approval +
+    result.skipped_exact + result.skipped_non_audio;
+  const emptyBatches = found ? 0 : (job.empty_batches || 0) + 1;
+  const done =
+    (job.last_id && to >= job.last_id) ||
+    (!job.last_id && from > 1 && emptyBatches >= 2);
   const nothingWorked =
     from === 1 &&
     result.added + result.copied_hidden + result.awaiting_approval +
@@ -690,7 +696,7 @@ async function processImportBatch(env) {
        added = added + ?, copied_hidden = copied_hidden + ?,
        awaiting_approval = awaiting_approval + ?, skipped_exact = skipped_exact + ?,
        skipped_non_audio = skipped_non_audio + ?, failed = failed + ?,
-       updated_at = unixepoch()
+       empty_batches = ?, updated_at = unixepoch()
      WHERE id = ?`,
   )
     .bind(
@@ -698,7 +704,7 @@ async function processImportBatch(env) {
       to + 1,
       result.added, result.copied_hidden, result.awaiting_approval,
       result.skipped_exact, result.skipped_non_audio, result.failed,
-      job.id,
+      emptyBatches, job.id,
     )
     .run();
 
@@ -781,7 +787,7 @@ async function listTracks(url, env) {
   });
   const { results } = await env.DB.prepare(
     `SELECT source_key AS id, title, performer, duration, file_size, mime_type,
-            file_name, caption, updated_at,
+            file_name, caption, updated_at, channel_message_id,
             (thumb_file_id IS NOT NULL) AS has_cover
      FROM tracks
      WHERE hidden = 0 ${conditions.length ? 'AND ' + conditions.join(' AND ') : ''}
@@ -803,13 +809,16 @@ async function stats(env) {
   return json(row || { visible: 0, hidden_too_large: 0, hidden_other: 0 });
 }
 
-async function streamTrack(request, env, id) {
+async function streamTrack(request, env, id, download = false) {
   const track = await env.DB.prepare(
-    'SELECT file_id, file_unique_id, file_size, mime_type FROM tracks WHERE source_key = ? AND hidden = 0',
+    'SELECT file_id, file_unique_id, file_size, mime_type, file_name, title, performer FROM tracks WHERE source_key = ? AND hidden = 0',
   )
     .bind(id)
     .first();
   if (!track || track.file_size > MAX_STREAM_BYTES) return json({ error: 'not found' }, 404);
+  const filename = download
+    ? track.file_name || `${track.performer ? track.performer + ' - ' : ''}${track.title}.mp3`
+    : null;
   return proxyTelegramFile(request, env, track.file_id, track.mime_type, track.file_unique_id || id, async () => {
     // File vanished from Telegram (post deleted): hide it so it stops showing.
     await env.DB.prepare(
@@ -817,7 +826,7 @@ async function streamTrack(request, env, id) {
     )
       .bind(id)
       .run();
-  });
+  }, filename);
 }
 
 async function streamCover(env, id) {
@@ -830,7 +839,7 @@ async function streamCover(env, id) {
   return proxyTelegramFile(new Request('https://internal/'), env, track.thumb_file_id, 'image/jpeg', id);
 }
 
-async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone) {
+async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone, filename) {
   const etag = '"' + String(id).replace(/"/g, '') + '"';
   if (request.headers.get('if-none-match') === etag) {
     return new Response(null, {
@@ -858,6 +867,10 @@ async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone) {
     'cache-control': 'private, max-age=604800',
     etag,
   });
+  if (filename) {
+    out.set('content-disposition',
+      "attachment; filename*=UTF-8''" + encodeURIComponent(filename));
+  }
   for (const name of ['content-length', 'content-range']) {
     const value = upstream.headers.get(name);
     if (value) out.set(name, value);
