@@ -326,7 +326,8 @@ async function load() {
 
 function currentViewTracks() {
   var base;
-  if (view.startsWith('channel:')) {
+  if (view === 'offline') base = allTracks.filter(function (t) { return isOffline(t.id); });
+  else if (view.startsWith('channel:')) {
     var prefix = view.slice(8) + ':';
     base = allTracks.filter(function (t) { return String(t.id).startsWith(prefix); });
   } else if (view === 'favorites') base = allTracks.filter(function (t) { return isFav(t.id); });
@@ -382,6 +383,7 @@ function renderViews() {
   var chips = [
     { key: 'all', label: 'All songs' },
     { key: 'favorites', label: '♥ Favorites (' + favorites.length + ')' },
+    { key: 'offline', label: '⬇ Offline (' + offlineIds.length + ')' },
   ];
   channels.forEach(function (c) {
     var count = allTracks.filter(function (t) {
@@ -482,12 +484,33 @@ function toggleFav(id) {
   renderViews(); render(); syncNowFav();
 }
 
-function playTrack(id, order) {
+var offlineIds = store.get('offlineIds', []);
+function isOffline(id) { return offlineIds.includes(id); }
+async function saveOffline(id) {
+  var cache = await caches.open('offline-songs');
+  await cache.add('/stream/' + encodeURIComponent(id));
+  if (!isOffline(id)) { offlineIds.push(id); store.set('offlineIds', offlineIds); }
+  renderViews(); render();
+}
+async function removeOffline(id) {
+  var cache = await caches.open('offline-songs');
+  await cache.delete('/stream/' + encodeURIComponent(id));
+  offlineIds = offlineIds.filter(function (x) { return x !== id; });
+  store.set('offlineIds', offlineIds);
+  renderViews(); render();
+}
+async function playTrack(id, order) {
   var t = byId(id);
   if (!t) return;
   currentId = id;
   if (order) playOrder = order;
-  audio.src = '/stream/' + encodeURIComponent(id);
+  var src = '/stream/' + encodeURIComponent(id);
+  try {
+    var cache = await caches.open('offline-songs');
+    var hit = await cache.match(src);
+    if (hit) src = URL.createObjectURL(await hit.blob());
+  } catch (e) {}
+  audio.src = src;
   audio.playbackRate = speeds[speedIdx];
   audio.play();
   document.getElementById('now').textContent = t.title;
@@ -540,7 +563,12 @@ function openAddSheet(id) {
   sheetCard.innerHTML =
     '<h2 dir="auto">' + esc(t.title) + '</h2><div class="sub" dir="auto">' + esc(t.performer || '') + ' · ' + esc(infoLine(t)) + '</div>' +
     '<button class="row" id="sheetQueue"><svg width="18" height="18"><use href="#i-list"/></svg> Play next (queue)</button>' +
-    '<a class="row" href="/download/' + encodeURIComponent(id) + '"><svg width="18" height="18"><use href="#i-download"/></svg> Download song</a>' +
+    '<button class="row" id="sheetOffline"><svg width="18" height="18"><use href="#i-download"/></svg> ' +
+      (isOffline(id) ? 'Remove from offline folder' : 'Save to offline folder (no internet later)') + '</button>' +
+    '<a class="row" href="/download/' + encodeURIComponent(id) + '"><svg width="18" height="18"><use href="#i-download"/></svg> Download as file</a>' +
+    (localStorage.getItem('settingsToken')
+      ? '<button class="row" id="sheetDelete" style="color:#ff8fa3"><svg width="18" height="18"><use href="#i-trash"/></svg> Delete song from player</button>'
+      : '') +
     (channelLink(t)
       ? '<a class="row" href="' + channelLink(t) + '" target="_blank" rel="noopener"><svg width="18" height="18"><use href="#i-external"/></svg> View in Telegram channel</a>'
       : '') +
@@ -552,6 +580,21 @@ function openAddSheet(id) {
     }).join('') +
     '<button class="row" id="sheetNew"><svg width="18" height="18"><use href="#i-plus"/></svg> New playlist…</button>';
   sheet.classList.add('open');
+  document.getElementById('sheetOffline').addEventListener('click', async function () {
+    this.textContent = 'Working…';
+    try { if (isOffline(id)) await removeOffline(id); else await saveOffline(id); } catch (e) {}
+    closeSheet();
+  });
+  var delBtn = document.getElementById('sheetDelete');
+  if (delBtn) delBtn.addEventListener('click', function () {
+    if (!confirm('Delete this song from the player?')) return;
+    fetch('/api/admin/delete-track', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + localStorage.getItem('settingsToken'),
+        'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id }),
+    }).then(function () { closeSheet(); load(); });
+  });
   document.getElementById('sheetQueue').addEventListener('click', function () {
     queue.push(id); renderQueue(); closeSheet();
   });

@@ -84,6 +84,13 @@ export default {
           ).bind(hours, String(body.channel || '')).run();
           return json({ ok: true, message: hours ? `Auto-scan every ${hours}h.` : 'Auto-scan off.' });
         }
+        if (url.pathname === '/api/admin/delete-track' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          await env.DB.prepare(
+            "UPDATE tracks SET hidden = 1, hidden_reason = 'removed' WHERE source_key = ?",
+          ).bind(String(body.id || '')).run();
+          return json({ ok: true, message: 'Song removed from the player.' });
+        }
         if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
           const messages = [];
           await cancelImports(env, async (text) => { messages.push(text); return { ok: true }; });
@@ -606,6 +613,10 @@ function randomId() {
 // backfill scan). Exact-file duplicates posted directly are recorded as
 // hidden duplicates so they never show twice in the player.
 async function indexTrack(env, track, channelMessageId) {
+  const removed = await env.DB.prepare(
+    "SELECT 1 AS x FROM tracks WHERE source_key = ? AND hidden_reason = 'removed'",
+  ).bind(track.source_key).first().catch(() => null);
+  if (removed) return null;
   let duplicateOf = null;
   if (track.file_unique_id) {
     const existing = await env.DB.prepare(
