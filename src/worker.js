@@ -805,12 +805,12 @@ async function stats(env) {
 
 async function streamTrack(request, env, id) {
   const track = await env.DB.prepare(
-    'SELECT file_id, file_size, mime_type FROM tracks WHERE source_key = ? AND hidden = 0',
+    'SELECT file_id, file_unique_id, file_size, mime_type FROM tracks WHERE source_key = ? AND hidden = 0',
   )
     .bind(id)
     .first();
   if (!track || track.file_size > MAX_STREAM_BYTES) return json({ error: 'not found' }, 404);
-  return proxyTelegramFile(request, env, track.file_id, track.mime_type, id, async () => {
+  return proxyTelegramFile(request, env, track.file_id, track.mime_type, track.file_unique_id || id, async () => {
     // File vanished from Telegram (post deleted): hide it so it stops showing.
     await env.DB.prepare(
       "UPDATE tracks SET hidden = 1, hidden_reason = 'unavailable' WHERE source_key = ?",
@@ -831,6 +831,13 @@ async function streamCover(env, id) {
 }
 
 async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone) {
+  const etag = '"' + String(id).replace(/"/g, '') + '"';
+  if (request.headers.get('if-none-match') === etag) {
+    return new Response(null, {
+      status: 304,
+      headers: { etag, 'cache-control': 'private, max-age=604800' },
+    });
+  }
   const file = await telegram(env, 'getFile', { file_id: fileId });
   if (!file.ok || !file.result?.file_path) {
     if (onGone) await onGone();
@@ -848,7 +855,8 @@ async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone) {
   const out = new Headers({
     'content-type': mimeType || 'application/octet-stream',
     'accept-ranges': 'bytes',
-    'cache-control': 'private, max-age=3600',
+    'cache-control': 'private, max-age=604800',
+    etag,
   });
   for (const name of ['content-length', 'content-range']) {
     const value = upstream.headers.get(name);
