@@ -738,7 +738,8 @@ load();
       var last = c.last_checked_at ? new Date(c.last_checked_at * 1000).toLocaleString() : 'never';
       html += '<div class="chanrow"><div class="meta"><b dir="auto">' +
         esc(c.title || c.username || 'Channel') + '</b>' +
-        '<div class="sub">' + (c.songs || 0) + ' songs · last checked ' + esc(last) + '</div></div>' +
+        '<div class="sub">' + (c.songs || 0) + ' songs · last checked ' + esc(last) +
+        ' · full scan daily</div></div>' +
         (job ? '<span class="badge live">Scanning ' + (job.percent === null ? '' : job.percent + '%') + '</span>' : '') +
         '</div>';
       if (job) {
@@ -747,7 +748,7 @@ load();
           job.added + ' new songs</div>';
       }
       html += '<div class="chanrow" style="border-top:0;padding-top:2px">' +
-        '<label class="meta">Auto-scan ' +
+        '<label class="meta">Auto-check for new songs ' +
         '<select data-interval="' + esc(c.chat_id) + '">' +
         [[1,'every hour'],[6,'every 6 hours'],[12,'every 12 hours'],[24,'daily'],[0,'off']]
           .map(function (o) {

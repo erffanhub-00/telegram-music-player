@@ -98,5 +98,6 @@ CREATE TABLE IF NOT EXISTS channels (
   scan_interval_hours INTEGER NOT NULL DEFAULT 6,
   last_scanned_id INTEGER NOT NULL DEFAULT 0,
   last_checked_at INTEGER,
+  last_full_scan_at INTEGER,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );

@@ -899,8 +899,11 @@ async function processImportBatch(env) {
     if (done) {
       await env.DB.prepare(
         `UPDATE channels SET last_scanned_id = MAX(last_scanned_id, ?),
-           last_checked_at = unixepoch() WHERE chat_id = ?`,
-      ).bind(totals.last_id || 0, job.source_chat_id).run().catch(() => {});
+           last_checked_at = unixepoch(),
+           last_full_scan_at = CASE WHEN ? THEN unixepoch() ELSE last_full_scan_at END
+         WHERE chat_id = ?`,
+      ).bind(totals.last_id || 0, job.next_id <= 1 ? 1 : 0, job.source_chat_id)
+        .run().catch(() => {});
       const finalText =
         `✅ Import finished for ${job.source_chat_id}\n${progressBar(100)} 100%\n` +
         `🎵 Added: ${totals.added}   🙈 Hidden >20MB: ${totals.copied_hidden}\n` +
@@ -920,6 +923,24 @@ async function processImportBatch(env) {
 }
 
 async function autoRescanDueChannels(env) {
+  // Default: one full scan per channel per day, fully automatic.
+  const fullDue = await env.DB.prepare(
+    `SELECT chat_id FROM channels
+     WHERE COALESCE(last_full_scan_at, 0) < unixepoch() - 86400
+       AND NOT EXISTS (SELECT 1 FROM channel_imports i
+                       WHERE i.source_chat_id = channels.chat_id AND i.status = 'active')
+     ORDER BY last_full_scan_at LIMIT 1`,
+  ).first().catch(() => null);
+  if (fullDue) {
+    const lastId = await probeLastPostId(env, fullDue.chat_id).catch(() => 0);
+    if (lastId) {
+      await env.DB.prepare(
+        `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
+         VALUES (?, ?, 'active', 1, ?)`,
+      ).bind(randomId(), fullDue.chat_id, lastId).run();
+      return;
+    }
+  }
   const due = await env.DB.prepare(
     `SELECT c.chat_id, c.last_scanned_id FROM channels c
      WHERE c.scan_interval_hours > 0
@@ -1181,7 +1202,7 @@ async function verifySettingsToken(env, token) {
 async function listChannels(env) {
   const { results } = await env.DB.prepare(
     `SELECT c.chat_id, c.title, c.username, c.scan_interval_hours,
-            c.last_scanned_id, c.last_checked_at,
+            c.last_scanned_id, c.last_checked_at, c.last_full_scan_at,
             (SELECT COUNT(*) FROM tracks t WHERE t.hidden = 0
               AND t.source_key LIKE c.chat_id || ':%') AS songs
      FROM channels c ORDER BY c.title`,
