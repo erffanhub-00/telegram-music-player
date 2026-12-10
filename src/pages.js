@@ -607,7 +607,15 @@ async function fillSongCache(id, url) {
   fillingCache[id] = true;
   // Wait a few seconds: if the user skips quickly, do not download the
   // whole song just to cache it.
-  await new Promise(function (r) { setTimeout(r, 8000); });
+  // Wait until the song is fully buffered so caching reuses the browser
+  // cache instead of downloading the song a second time.
+  for (var i = 0; i < 120; i++) {
+    await new Promise(function (r) { setTimeout(r, 5000); });
+    if (currentId !== id) { fillingCache[id] = false; return; }
+    if (audio.duration && audio.buffered.length &&
+        audio.buffered.end(audio.buffered.length - 1) >= audio.duration - 1) break;
+    if (i === 119) { fillingCache[id] = false; return; }
+  }
   try {
     if (currentId !== id) return;
     var settings = await caches.open('cache-settings');
