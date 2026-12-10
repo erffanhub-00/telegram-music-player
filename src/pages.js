@@ -609,7 +609,10 @@ function deleteSong(id) {
 function isOffline(id) { return offlineIds.includes(id); }
 async function saveOffline(id) {
   var cache = await caches.open('offline-songs');
-  await cache.add('/stream/' + encodeURIComponent(id));
+  var url = '/stream/' + encodeURIComponent(id);
+  var res = await fetch(url);
+  if (!res.ok) throw new Error('download failed');
+  await cache.put(url, res);
   if (!isOffline(id)) { offlineIds.push(id); store.set('offlineIds', offlineIds); }
   renderViews(); render();
 }
