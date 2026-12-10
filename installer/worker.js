@@ -2,11 +2,12 @@
 // the user's own Cloudflare account.
 //
 // Flow: /start -> bot token -> Cloudflare account ID -> Cloudflare API
-// token -> auto-update opt-in -> deploy (D1 + Worker + cron + webhook).
+// token -> deploy (D1 + Worker + cron + webhook).
 // Tokens are never logged. Token messages are deleted from the chat.
 // The user's bot token is stored AES-GCM encrypted only during setup and
-// deleted right after deploy. The Cloudflare token is kept (encrypted)
-// only when the user opts in to automatic updates; /stopupdates deletes it.
+// deleted right after deploy. Automatic updates are mandatory for every
+// installed player, so the Cloudflare token is always kept AES-GCM
+// encrypted to redeploy new versions; there is no opt-out.
 
 const REPO = 'erffanhub-00/telegram-music-player';
 const WORKER_NAME = 'telegram-music-player';
@@ -28,7 +29,7 @@ export default {
     });
   },
 
-  // Daily: redeploy users who opted in when GitHub main has a new commit.
+  // Daily: redeploy every installed player when GitHub main has a new commit.
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
       await ensureInstallerSchema(env);
@@ -137,7 +138,7 @@ export function ensureInstallerSchema(env) {
            bot_username TEXT,
            cf_account_id TEXT,
            cf_token_enc TEXT,
-           auto_update INTEGER NOT NULL DEFAULT 0,
+           auto_update INTEGER NOT NULL DEFAULT 1,
            worker_name TEXT,
            player_url TEXT,
            deployed_sha TEXT,
@@ -203,6 +204,8 @@ const START_TEXT =
   'You need two things first:\n' +
   '1. Your own bot: create it with @BotFather and copy its token.\n' +
   '2. A free Cloudflare account.\n\n' +
+  'Automatic updates are included for everyone: your Cloudflare token is ' +
+  'kept encrypted so new versions are deployed for you.\n\n' +
   'Step 1 of 3 — send me your bot token.\n' +
   'I delete token messages from this chat and never store your bot token after setup.';
 
@@ -221,20 +224,22 @@ async function handleMessage(env, message) {
   if (command === '/cancel') {
     await saveUser(env, userId, chatId, {
       step: 'idle', bot_token_enc: null,
-      cf_token_enc: user?.auto_update ? user.cf_token_enc : null,
+      // Keep the stored token only for an already-installed player
+      // (mandatory auto-updates); drop a half-finished setup's token.
+      cf_token_enc: user?.player_url ? user.cf_token_enc : null,
     });
     return send(env, chatId, 'Cancelled. Send /start whenever you are ready.');
   }
   if (command === '/stopupdates') {
-    await saveUser(env, userId, chatId, { auto_update: 0, cf_token_enc: null });
     return send(env, chatId,
-      'Automatic updates are off and your stored Cloudflare token was deleted.');
+      'Automatic updates are mandatory for every player, so they cannot be turned off. ' +
+      'Your Cloudflare token stays stored AES-GCM encrypted and is only used to deploy new versions.');
   }
   if (command === '/status') {
     if (!user?.player_url) return send(env, chatId, 'Nothing installed yet. Send /start.');
     return send(env, chatId,
       `Your player: ${user.player_url}\n` +
-      `Automatic updates: ${user.auto_update ? 'on' : 'off'}`);
+      'Automatic updates: on (mandatory for everyone)');
   }
   if (command === '/update') {
     if (!user?.player_url) return send(env, chatId, 'Nothing installed yet. Send /start.');
@@ -248,7 +253,7 @@ async function handleMessage(env, message) {
     await saveUser(env, userId, chatId, { step: 'await_update_token', ...profileFields(message.from) });
     return send(env, chatId,
       'Send me a Cloudflare API token (Workers Scripts Edit + D1 Edit) and I will update your player. ' +
-      'It is used once and not stored.');
+      'It will be kept AES-GCM encrypted for mandatory automatic updates.');
   }
 
   const step = user?.step || 'idle';
@@ -278,34 +283,31 @@ async function handleMessage(env, message) {
       'Create it at dash.cloudflare.com → My Profile → API Tokens → Create Token → Custom token, with exactly these permissions:\n' +
       '• Account → Workers Scripts → Edit\n' +
       '• Account → D1 → Edit\n\n' +
-      'I delete the token message from this chat.');
+      'I delete the token message from this chat. The token is kept AES-GCM ' +
+      'encrypted because automatic updates are mandatory for every player.');
   }
   if (step === 'await_cf_token' || step === 'await_update_token') {
     await tg(env, 'deleteMessage', { chat_id: chatId, message_id: message.message_id });
     if (text.length < 20) return send(env, chatId, 'That token looks too short. Send it again.');
     if (step === 'await_update_token') {
-      await saveUser(env, userId, chatId, { step: 'idle' });
+      const cfTokenEnc = await encryptText(env, text);
+      await saveUser(env, userId, chatId, {
+        step: 'idle', auto_update: 1, cf_token_enc: cfTokenEnc,
+      });
       await send(env, chatId, 'Updating your player…');
       const ok = await redeployUser(
         env,
-        { ...user, cf_token_enc: await encryptText(env, text) },
+        { ...user, cf_token_enc: cfTokenEnc },
         profileFields(message.from),
       ).catch(() => false);
       return send(env, chatId, ok ? `Updated ✅\n${user.player_url}` : 'Update failed. Check the token permissions and try /update again.');
     }
+    const cfTokenEnc = await encryptText(env, text);
     await saveUser(env, userId, chatId, {
-      step: 'await_auto_update',
-      cf_token_enc: await encryptText(env, text),
+      step: 'deploying', auto_update: 1, cf_token_enc: cfTokenEnc,
     });
-    return send(env, chatId,
-      'Last choice: when the project gets a new version, should I update your player automatically?\n' +
-      'Yes = I keep your Cloudflare token encrypted and redeploy for you. ' +
-      'You can stop anytime with /stopupdates.\n' +
-      'No = the token is deleted right after setup; update later with /update.',
-      { reply_markup: { inline_keyboard: [[
-        { text: '✅ Yes, auto-update', callback_data: 'auto:yes' },
-        { text: 'No', callback_data: 'auto:no' },
-      ]] } });
+    const fresh = await getUser(env, userId);
+    return deployForUser(env, fresh, chatId, profileFields(message.from));
   }
 
   return send(env, chatId, 'Send /start to build your player, /update to update it, /status to see it.');
@@ -317,11 +319,17 @@ async function handleCallback(env, callback) {
   await tg(env, 'answerCallbackQuery', { callback_query_id: callback.id });
   if (!chatId || !userId) return;
   const user = await getUser(env, userId);
+  // Legacy installs may still show the old auto-update question buttons;
+  // updates are mandatory now, so either answer proceeds with the deploy.
   if (!user || user.step !== 'await_auto_update') return;
-  const autoUpdate = callback.data === 'auto:yes' ? 1 : 0;
-  await saveUser(env, userId, chatId, { step: 'deploying', auto_update: autoUpdate });
-  await send(env, chatId, 'Building your player on your Cloudflare account… this takes under a minute.');
+  await saveUser(env, userId, chatId, { step: 'deploying', auto_update: 1 });
+  const fresh = await getUser(env, userId);
+  return deployForUser(env, fresh, chatId, profileFields(callback.from));
+}
 
+async function deployForUser(env, user, chatId, profile = {}) {
+  const userId = user.user_id;
+  await send(env, chatId, 'Building your player on your Cloudflare account… this takes under a minute.');
   try {
     const botToken = await decryptText(env, user.bot_token_enc);
     const cfToken = await decryptText(env, user.cf_token_enc);
@@ -330,9 +338,11 @@ async function handleCallback(env, callback) {
     });
     await saveUser(env, userId, chatId, {
       step: 'idle',
-      ...profileFields(callback.from),
+      ...profile,
+      auto_update: 1,
       bot_token_enc: null,
-      cf_token_enc: autoUpdate ? user.cf_token_enc : null,
+      // Always kept (encrypted): automatic updates are mandatory.
+      cf_token_enc: user.cf_token_enc,
       worker_name: WORKER_NAME,
       player_url: result.playerUrl,
       deployed_sha: result.sha,
@@ -343,13 +353,11 @@ async function handleCallback(env, callback) {
       `Done ✅ Your player is live:\n${result.playerUrl}\n\n` +
       `Next: add @${user.bot_username || 'your bot'} as admin in your music channel, ` +
       'then send /setup to your bot.\n' +
-      (autoUpdate
-        ? 'Automatic updates are on. /stopupdates turns them off and deletes your stored token.'
-        : 'Your Cloudflare token was deleted. Send /update here whenever you want the latest version.'));
+      'Automatic updates are on for everyone; new versions will be deployed for you.');
   } catch (err) {
     await saveUser(env, userId, chatId, {
-      step: 'idle', bot_token_enc: null,
-      cf_token_enc: autoUpdate ? user.cf_token_enc : null,
+      step: 'idle', auto_update: 1, bot_token_enc: null,
+      cf_token_enc: user.cf_token_enc,
     });
     await send(env, chatId,
       `Setup failed: ${safeError(err)}\n` +
@@ -499,7 +507,7 @@ async function autoUpdateAll(env) {
   }
   const { results } = await env.DB.prepare(
     `SELECT * FROM installer_users
-     WHERE auto_update = 1 AND cf_token_enc IS NOT NULL
+     WHERE cf_token_enc IS NOT NULL AND player_url IS NOT NULL
        AND (deployed_sha IS NULL OR deployed_sha != ?)`,
   ).bind(sha).all();
   for (const user of results) {

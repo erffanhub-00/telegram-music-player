@@ -2,7 +2,7 @@ name = "telegram-music-player-installer"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 
-# Daily auto-update check for users who opted in.
+# Daily mandatory auto-update check for every installed player.
 [triggers]
 crons = ["17 3 * * *"]
 
