@@ -80,6 +80,21 @@ Duplicates are checked in layers, before anything is indexed:
 
 You need a Telegram bot and a free Cloudflare account.
 
+### One-command installer (recommended)
+
+Create a bot with [@BotFather](https://t.me/BotFather), clone this repo,
+then run the installer. It asks for your bot token and Telegram ID and
+does everything else: D1 database, secrets, deploy, and webhook.
+
+```sh
+./install.sh        # Linux / macOS
+.\install.ps1       # Windows PowerShell
+```
+
+Then add the bot as admin in your channel and send `/setup` to it.
+
+### Manual setup
+
 1. Create a bot with [@BotFather](https://t.me/BotFather) and add it as an
    admin to your music channel.
 2. Clone this repo and create the D1 database:

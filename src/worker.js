@@ -254,6 +254,18 @@ async function handleOwnerMessage(env, message, origin = '') {
         'Make sure this bot is admin in that channel first.',
     );
   }
+  if (command === '/setup') {
+    return reply(
+      '🛠 Setup\n\n' +
+        '1. Add this bot as admin in your music channel.\n' +
+        '2. Tap "Add channel" in /menu and send the channel ID, @name, or a post link. ' +
+        'All its songs are indexed in place — nothing is copied.\n' +
+        '3. Send /settings to get your private website settings link.\n\n' +
+        'New songs posted in the channel appear in the player automatically. ' +
+        'Suspected duplicates always wait for your approval.',
+      { reply_markup: menuKeyboard() },
+    );
+  }
   if (command === '/stats') return reply(await botStatsText(env));
   if (command === '/settings') {
     const token = await makeSettingsToken(env);
