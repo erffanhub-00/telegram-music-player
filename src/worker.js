@@ -30,7 +30,11 @@ export default {
     const url = new URL(request.url);
     try {
       if (url.pathname === '/webhook' && request.method === 'POST') return handleWebhook(request, env);
-      if (url.pathname === '/') return html(PLAYER_HTML);
+      if (url.pathname === '/') {
+        return new Response(PLAYER_HTML, {
+          headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' },
+        });
+      }
       if (url.pathname === '/manifest.webmanifest') {
         return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
       }

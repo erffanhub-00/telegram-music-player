@@ -449,7 +449,12 @@ function render() {
         '</span>' +
         '<button class="iconbtn fav' + (isFav(t.id) ? ' on' : '') + '" data-fav="' + esc(t.id) + '" title="Favorite">' +
           '<svg width="19" height="19"><use href="#i-heart' + (isFav(t.id) ? '-fill' : '') + '"/></svg></button>' +
-        '<button class="iconbtn" data-add="' + esc(t.id) + '" title="Add to playlist / queue">' +
+        '<button class="iconbtn' + (isOffline(t.id) ? ' on' : '') + '" data-offline="' + esc(t.id) +
+          '" title="' + (isOffline(t.id) ? 'Saved offline — tap to remove' : 'Save offline') + '">' +
+          '<svg width="19" height="19"><use href="#i-download"/></svg></button>' +
+        '<button class="iconbtn" data-delete="' + esc(t.id) + '" title="Delete song">' +
+          '<svg width="19" height="19"><use href="#i-trash"/></svg></button>' +
+        '<button class="iconbtn" data-add="' + esc(t.id) + '" title="More options">' +
           '<svg width="19" height="19"><use href="#i-plus"/></svg></button>' +
       '</div>';
     }).join('');
@@ -464,6 +469,19 @@ function render() {
     });
     listEl.querySelectorAll('[data-add]').forEach(function (b) {
       b.addEventListener('click', function () { openAddSheet(b.dataset.add); });
+    });
+    listEl.querySelectorAll('[data-offline]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        b.disabled = true;
+        try {
+          if (isOffline(b.dataset.offline)) await removeOffline(b.dataset.offline);
+          else await saveOffline(b.dataset.offline);
+        } catch (e) { alert('Could not save offline. Check your connection.'); }
+        render();
+      });
+    });
+    listEl.querySelectorAll('[data-delete]').forEach(function (b) {
+      b.addEventListener('click', function () { deleteSong(b.dataset.delete); });
     });
   }
   renderQueue();
@@ -492,6 +510,20 @@ function toggleFav(id) {
 }
 
 var offlineIds = store.get('offlineIds', []);
+var hiddenIds = store.get('hiddenIds', []);
+function deleteSong(id) {
+  if (!confirm('Delete this song from the player?')) return;
+  var token = localStorage.getItem('settingsToken');
+  if (token) {
+    fetch('/api/admin/delete-track', {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id }),
+    }).then(function () { load(); });
+  } else {
+    hiddenIds.push(id); store.set('hiddenIds', hiddenIds); render();
+  }
+}
 function isOffline(id) { return offlineIds.includes(id); }
 async function saveOffline(id) {
   var cache = await caches.open('offline-songs');
@@ -573,9 +605,7 @@ function openAddSheet(id) {
     '<button class="row" id="sheetOffline"><svg width="18" height="18"><use href="#i-download"/></svg> ' +
       (isOffline(id) ? 'Remove from offline folder' : 'Save to offline folder (no internet later)') + '</button>' +
     '<a class="row" href="/download/' + encodeURIComponent(id) + '"><svg width="18" height="18"><use href="#i-download"/></svg> Download as file</a>' +
-    (localStorage.getItem('settingsToken')
-      ? '<button class="row" id="sheetDelete" style="color:#ff8fa3"><svg width="18" height="18"><use href="#i-trash"/></svg> Delete song from player</button>'
-      : '') +
+    '<button class="row" id="sheetDelete" style="color:#ff8fa3"><svg width="18" height="18"><use href="#i-trash"/></svg> Delete song from player</button>' +
     (channelLink(t)
       ? '<a class="row" href="' + channelLink(t) + '" target="_blank" rel="noopener"><svg width="18" height="18"><use href="#i-external"/></svg> View in Telegram channel</a>'
       : '') +
@@ -592,15 +622,8 @@ function openAddSheet(id) {
     try { if (isOffline(id)) await removeOffline(id); else await saveOffline(id); } catch (e) {}
     closeSheet();
   });
-  var delBtn = document.getElementById('sheetDelete');
-  if (delBtn) delBtn.addEventListener('click', function () {
-    if (!confirm('Delete this song from the player?')) return;
-    fetch('/api/admin/delete-track', {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + localStorage.getItem('settingsToken'),
-        'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: id }),
-    }).then(function () { closeSheet(); load(); });
+  document.getElementById('sheetDelete').addEventListener('click', function () {
+    closeSheet(); deleteSong(id);
   });
   document.getElementById('sheetQueue').addEventListener('click', function () {
     queue.push(id); renderQueue(); closeSheet();
@@ -922,7 +945,7 @@ export const MANIFEST = JSON.stringify({
 });
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#00c2a8"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><path d="M208 352V160l144-32v176" fill="none" stroke="#fff" stroke-width="32" stroke-linejoin="round"/><circle cx="168" cy="352" r="48" fill="#fff"/><circle cx="312" cy="304" r="48" fill="#fff"/></svg>`;
 export const SERVICE_WORKER = `
-const SHELL = 'app-shell-v1';
+const SHELL = 'app-shell-v2';
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/manifest.webmanifest', '/icon.svg'])));
   self.skipWaiting();
