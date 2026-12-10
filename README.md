@@ -24,6 +24,10 @@ Anyone with the player link ──listen in the browser, no login─────
   `@username`, or a channel link. Every song is imported automatically in
   batches of 50 posts, resuming where it left off. `/imports` shows
   progress, `/cancelimport` stops it.
+- **Bot menu:** `/menu` (or `/start`) shows buttons for adding a channel,
+  import status, cancel, backfill, and stats. `/addchannel` asks for the
+  channel, then imports it. Ordinary bot replies delete themselves after
+  2 minutes; approval requests stay until you decide.
 - **Player:** public, English, mobile-first. Search, covers,
   next/previous, shuffle, repeat, seeking, and lock-screen controls
   (MediaSession). Anyone with the link can listen; only you can add songs.

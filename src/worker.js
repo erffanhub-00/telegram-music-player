@@ -59,7 +59,7 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(processImportBatch(env));
+    ctx.waitUntil(Promise.all([processImportBatch(env), cleanupBotMessages(env)]));
   },
 };
 
@@ -73,7 +73,7 @@ async function handleWebhook(request, env) {
   if (!update) return json({ ok: true });
 
   if (update.callback_query) {
-    await handleApprovalCallback(env, update.callback_query);
+    await handleCallback(env, update.callback_query).catch((err) => console.error(err));
     return json({ ok: true });
   }
 
@@ -89,7 +89,13 @@ async function handleWebhook(request, env) {
   // Only the owner can feed the bot, so nobody else can post into the channel.
   const message = update.message;
   if (message && env.OWNER_ID && String(message.from?.id) === String(env.OWNER_ID)) {
-    await handleOwnerMessage(env, message);
+    await handleOwnerMessage(env, message).catch(async (err) => {
+      console.error(err);
+      await telegram(env, 'sendMessage', {
+        chat_id: message.chat.id,
+        text: '⚠️ Something went wrong handling that. Please try again.',
+      }).catch(() => {});
+    });
   }
   return json({ ok: true });
 }
@@ -100,12 +106,41 @@ async function handleWebhook(request, env) {
 // until the owner approves them with the inline buttons.
 async function handleOwnerMessage(env, message) {
   const target = targetChannelId(env);
-  const reply = (text, extra = {}) =>
-    telegram(env, 'sendMessage', { chat_id: message.chat.id, text, ...extra });
+  const reply = async (text, extra = {}) => {
+    const sent = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text, ...extra });
+    // Keep the chat clean: ordinary bot replies delete themselves after
+    // 2 minutes. Approval requests and menus stay until handled.
+    if (sent.ok && !text.startsWith('⚠️') && !extra.reply_markup) {
+      await scheduleBotMessageDelete(env, message.chat.id, sent.result.message_id, 120);
+    }
+    return sent;
+  };
 
   if (!target) return reply('TARGET_CHANNEL_ID is not set yet.');
 
   const text = (message.text || '').trim();
+  const command = text.split(/\s+/)[0].toLowerCase().replace(/@.*$/, '');
+
+  if (['/start', '/menu', '/help'].includes(command)) {
+    return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
+  }
+  if (command === '/addchannel') {
+    await setBotState(env, 'awaiting_channel', '1', 600);
+    return reply(
+      'Send me the channel to import: its ID (-100...), @name, or a post link from it.\n' +
+        'Make sure this bot is admin in that channel first.',
+    );
+  }
+  if (command === '/stats') return reply(await botStatsText(env));
+  if (command === '/player') {
+    return reply('Open your player from the link you deployed this Worker to.');
+  }
+
+  // After /addchannel, the next plain message is the channel reference.
+  if (text && !text.startsWith('/') && (await getBotState(env, 'awaiting_channel'))) {
+    await clearBotState(env, 'awaiting_channel');
+    return startChannelImport(env, text, reply);
+  }
   if (text === '/imports') return reply(await importStatusText(env));
   if (/^\/backfill(\s|$)/i.test(text)) {
     const [, fromRaw, toRaw] = text.split(/\s+/);
@@ -156,10 +191,7 @@ async function handleOwnerMessage(env, message) {
   }
 
   if (message.text) {
-    return reply(
-      'Forward me a song from any channel, send me a t.me post link, ' +
-        'or send me a channel ID or @name and I will import all its songs.',
-    );
+    return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
   }
 
   return ingestCandidate(env, {
@@ -334,6 +366,113 @@ async function copyIntoChannel(env, { track, sourceKeys, copyFrom, dedupeKey, re
 }
 
 // Owner tapped Add anyway / Skip on a suspected duplicate.
+const MENU_TEXT =
+  '🎵 Music bot menu\n\n' +
+  '• Forward a song here to add it to your channel and player.\n' +
+  '• Add a channel to import all its songs automatically.\n' +
+  '• Suspected duplicates always wait for your approval.';
+
+function menuKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: '➕ Add channel', callback_data: 'menu:addchannel' }],
+      [
+        { text: '📥 Import status', callback_data: 'menu:imports' },
+        { text: '⛔ Cancel import', callback_data: 'menu:cancelimport' },
+      ],
+      [
+        { text: '🔄 Backfill channel', callback_data: 'menu:backfill' },
+        { text: '📊 Stats', callback_data: 'menu:stats' },
+      ],
+    ],
+  };
+}
+
+async function setBotState(env, key, value, ttlSeconds) {
+  await env.DB.prepare(
+    `INSERT INTO bot_state (key, value, expires_at) VALUES (?, ?, unixepoch() + ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`,
+  ).bind(key, value, ttlSeconds).run();
+}
+async function getBotState(env, key) {
+  const row = await env.DB.prepare(
+    'SELECT value FROM bot_state WHERE key = ? AND expires_at > unixepoch()',
+  ).bind(key).first();
+  return row?.value || null;
+}
+async function clearBotState(env, key) {
+  await env.DB.prepare('DELETE FROM bot_state WHERE key = ?').bind(key).run();
+}
+async function scheduleBotMessageDelete(env, chatId, messageId, delaySeconds) {
+  await env.DB.prepare(
+    'INSERT OR IGNORE INTO bot_messages (chat_id, message_id, delete_at) VALUES (?, ?, unixepoch() + ?)',
+  ).bind(String(chatId), messageId, delaySeconds).run().catch(() => {});
+}
+async function cleanupBotMessages(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT chat_id, message_id FROM bot_messages WHERE delete_at <= unixepoch() LIMIT 50',
+  ).all().catch(() => ({ results: [] }));
+  for (const row of results) {
+    await telegram(env, 'deleteMessage', { chat_id: row.chat_id, message_id: row.message_id })
+      .catch(() => {});
+    await env.DB.prepare('DELETE FROM bot_messages WHERE chat_id = ? AND message_id = ?')
+      .bind(row.chat_id, row.message_id).run().catch(() => {});
+  }
+}
+async function botStatsText(env) {
+  const row = await env.DB.prepare(
+    `SELECT SUM(hidden = 0) AS visible, SUM(hidden = 1) AS hidden FROM tracks`,
+  ).first();
+  const imports = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM channel_imports WHERE status = 'active'",
+  ).first();
+  return `📊 Library: ${row?.visible || 0} songs in the player, ${row?.hidden || 0} hidden.\n` +
+    `Active imports: ${imports?.n || 0}.`;
+}
+
+async function handleCallback(env, callback) {
+  if (String(callback.data || '').startsWith('menu:')) {
+    return handleMenuCallback(env, callback);
+  }
+  return handleApprovalCallback(env, callback);
+}
+
+async function handleMenuCallback(env, callback) {
+  const answer = (text) =>
+    telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id, text });
+  if (!env.OWNER_ID || String(callback.from?.id) !== String(env.OWNER_ID)) {
+    return answer('Not allowed.');
+  }
+  const action = String(callback.data).slice(5);
+  const chatId = callback.message?.chat?.id;
+  const reply = async (text, extra = {}) => {
+    const sent = await telegram(env, 'sendMessage', { chat_id: chatId, text, ...extra });
+    if (sent.ok && !extra.reply_markup) {
+      await scheduleBotMessageDelete(env, chatId, sent.result.message_id, 120);
+    }
+    return sent;
+  };
+  await answer('');
+  if (action === 'addchannel') {
+    await setBotState(env, 'awaiting_channel', '1', 600);
+    return reply(
+      'Send me the channel to import: its ID (-100...), @name, or a post link from it.\n' +
+        'Make sure this bot is admin in that channel first.',
+    );
+  }
+  if (action === 'imports') return reply(await importStatusText(env));
+  if (action === 'cancelimport') return cancelImports(env, reply);
+  if (action === 'stats') return reply(await botStatsText(env));
+  if (action === 'backfill') {
+    const result = await scanTargetRange(env, 1, 50);
+    return reply(
+      `Backfill done: ${result.added} added, ${result.hidden} hidden, ` +
+        `${result.duplicates} duplicates, ${result.skipped} skipped, ${result.failed} failed.`,
+    );
+  }
+  return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
+}
+
 async function handleApprovalCallback(env, callback) {
   const answer = (text) =>
     telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id, text });

@@ -74,3 +74,17 @@ CREATE TABLE IF NOT EXISTS channel_imports (
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Bot conversation state (e.g. waiting for a channel id after /addchannel)
+-- and bot replies scheduled for auto-deletion to keep the chat clean.
+CREATE TABLE IF NOT EXISTS bot_state (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_messages (
+  chat_id TEXT NOT NULL,
+  message_id INTEGER NOT NULL,
+  delete_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, message_id)
+);
