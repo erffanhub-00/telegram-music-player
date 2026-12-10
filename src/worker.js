@@ -109,9 +109,15 @@ export default {
         }
         if (url.pathname === '/api/admin/delete-track' && request.method === 'POST') {
           const body = await request.json().catch(() => ({}));
+          const delId = String(body.id || '');
           await env.DB.prepare(
             "UPDATE tracks SET hidden = 1, hidden_reason = 'removed' WHERE source_key = ?",
-          ).bind(String(body.id || '')).run();
+          ).bind(delId).run();
+          await env.DB.prepare(
+            `UPDATE tracks SET hidden = 0, hidden_reason = NULL, duplicate_of = NULL
+             WHERE source_key = (SELECT source_key FROM tracks
+               WHERE duplicate_of = ? AND hidden_reason = 'duplicate' LIMIT 1)`,
+          ).bind(delId).run();
           return json({ ok: true, message: 'Song removed from the player.' });
         }
         if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
@@ -614,9 +620,9 @@ async function decideApproval(env, id, action) {
   const sourceKey =
     sourceKeys.find((k) => /^-?\d+:\d+$/.test(k)) ||
     sourceKeys.find((k) => /^@[A-Za-z0-9_]+:\d+$/.test(k)) ||
-    `file:${pending.file_unique_id}`;
+    `file:${pending.file_unique_id || pending.dedupe_key}`;
   const channelMessageId = Number(sourceKey.split(':').pop()) || null;
-  await indexTrack(env,
+  const dupOf = await indexTrack(env,
     { ...track, source_key: sourceKey, channel_message_id: channelMessageId },
     channelMessageId);
   for (const key of sourceKeys) {
@@ -624,6 +630,11 @@ async function decideApproval(env, id, action) {
       .bind(key).run();
   }
   await env.DB.prepare("UPDATE pending_ingests SET status = 'indexed' WHERE id = ?").bind(id).run();
+  if (dupOf) return { ok: true, message: 'Already in your library (same file).' };
+  const removedRow = await env.DB.prepare(
+    "SELECT 1 AS x FROM tracks WHERE source_key = ? AND hidden_reason = 'removed'",
+  ).bind(sourceKey).first().catch(() => null);
+  if (removedRow) return { ok: true, message: 'That song was removed before, so it stays removed.' };
   return { ok: true, message: `Added: ${describeTrack(pending)}` };
 }
 
@@ -699,12 +710,26 @@ async function indexTrack(env, track, channelMessageId) {
     if (existing) duplicateOf = existing.source_key;
   }
 
-  await upsertTrack(env, {
-    ...track,
-    hidden: duplicateOf ? 1 : track.hidden,
-    hidden_reason: duplicateOf ? 'duplicate' : track.hidden_reason,
-    duplicate_of: duplicateOf,
-  });
+  try {
+    await upsertTrack(env, {
+      ...track,
+      hidden: duplicateOf ? 1 : track.hidden,
+      hidden_reason: duplicateOf ? 'duplicate' : track.hidden_reason,
+      duplicate_of: duplicateOf,
+    });
+  } catch (err) {
+    // Parallel ingest of the same file won the canonical unique index:
+    // record this post as its hidden duplicate instead of throwing.
+    if (!track.file_unique_id || duplicateOf) throw err;
+    const winner = await env.DB.prepare(
+      'SELECT source_key FROM tracks WHERE file_unique_id = ? AND duplicate_of IS NULL',
+    ).bind(track.file_unique_id).first();
+    if (!winner) throw err;
+    duplicateOf = winner.source_key;
+    await upsertTrack(env, {
+      ...track, hidden: 1, hidden_reason: 'duplicate', duplicate_of: duplicateOf,
+    });
+  }
 
 
   // Indexing confirms the copy landed; the reservation can go.
@@ -902,8 +927,8 @@ async function rememberChannel(env, chat, addedByOwner = false) {
   await env.DB.prepare(
     `INSERT INTO channels (chat_id, title, username, last_full_scan_at, updated_at)
      VALUES (?, ?, ?, CASE WHEN ? THEN unixepoch() END, unixepoch())
-     ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title,
-       username = excluded.username, updated_at = unixepoch(),
+     ON CONFLICT(chat_id) DO UPDATE SET title = COALESCE(excluded.title, channels.title),
+       username = COALESCE(excluded.username, channels.username), updated_at = unixepoch(),
        last_full_scan_at = COALESCE(channels.last_full_scan_at, excluded.last_full_scan_at)`,
   ).bind(String(chat.id), chat.title || null, chat.username || null,
     addedByOwner ? 1 : 0).run().catch(() => {});
@@ -1272,10 +1297,10 @@ async function stats(env) {
     `SELECT
        SUM(hidden = 0) AS visible,
        SUM(hidden = 1 AND hidden_reason = 'too_large') AS hidden_too_large,
-       SUM(hidden = 1 AND hidden_reason != 'too_large') AS hidden_other
+       SUM(hidden = 1 AND COALESCE(hidden_reason, '') != 'too_large') AS hidden_other
      FROM tracks`,
   ).first();
-  return json(row || { visible: 0, hidden_too_large: 0, hidden_other: 0 });
+  return json({ visible: row?.visible || 0, hidden_too_large: row?.hidden_too_large || 0, hidden_other: row?.hidden_other || 0 });
 }
 
 async function streamTrack(request, env, id, download = false) {
@@ -1324,10 +1349,16 @@ async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone, fil
   const headers = {};
   const range = request.headers.get('range');
   if (range) headers.range = range;
-  const upstream = await fetch(
-    `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.result.file_path}`,
-    { headers },
-  );
+  let upstream;
+  try {
+    upstream = await fetch(
+      `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.result.file_path}`,
+      { headers },
+    );
+  } catch (err) {
+    return json({ error: 'file unavailable' }, 502);
+  }
+  if (upstream.status === 404 && onGone) await onGone();
   if (!upstream.ok && upstream.status !== 206) return json({ error: 'file unavailable' }, 502);
 
   const out = new Headers({
@@ -1405,7 +1436,7 @@ async function listChannels(env, includeInternal = false) {
     `SELECT c.chat_id, c.title, c.username, c.scan_interval_hours,
             c.last_scanned_id, c.last_checked_at, c.last_full_scan_at,
             (SELECT COUNT(*) FROM tracks t WHERE t.hidden = 0
-              AND t.source_key LIKE c.chat_id || ':%') AS songs
+              AND t.source_key LIKE REPLACE(REPLACE(REPLACE(c.chat_id,'\\','\\\\'),'%','\\%'),'_','\\_') || ':%' ESCAPE '\\') AS songs
      FROM channels c ORDER BY c.title`,
   ).all().catch(() => ({ results: [] }));
   for (const channel of results) {

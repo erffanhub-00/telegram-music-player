@@ -361,7 +361,7 @@ var userPaused = false;
 function savePlayback() {
   if (!currentId) return;
   store.set('playback', { id: currentId, time: audio.currentTime || 0,
-    playing: !audio.paused && !userPaused, order: playOrder });
+    playing: !userPaused && !audio.ended, order: playOrder });
 }
 async function restorePlayback() {
   var saved = store.get('playback', null);
@@ -814,7 +814,7 @@ audio.addEventListener('ended', function () {
   if (queue.length) return playTrack(queue.shift());
   var order = playOrder.length ? playOrder : viewTracks.map(function (t) { return t.id; });
   var i = order.indexOf(currentId);
-  if (repeatMode === 0 && i === order.length - 1 && !shuffle) return;
+  if (repeatMode === 0 && i === order.length - 1 && !shuffle) { userPaused = true; savePlayback(); return; }
   step(1);
 });
 var lastSave = 0;
@@ -905,7 +905,7 @@ load();
   async function renderCache() {
     var el = document.getElementById('cacheBody');
     if (!el) return;
-    if (!allTracks.length) { try { await load(); } catch (e) {} }
+    if (!allTracks.length && !window.__cacheLoadTried) { window.__cacheLoadTried = true; try { await load(); } catch (e) {} }
     var requests = [], enabled = true, estimate = '';
     try {
       var songCache = await caches.open('songs-v1');
@@ -1149,16 +1149,15 @@ load();
     }
     Promise.all([
       fetch('/api/admin/imports', { headers: headers() })
-        .then(function (r) { if (!r.ok) throw new Error('locked'); return r.json(); }),
+        .then(function (r) { if (!r.ok) { var e = new Error('locked'); e.status = r.status; throw e; } return r.json(); }),
       fetch('/api/admin/approvals', { headers: headers() })
         .then(function (r) { return r.ok ? r.json() : { approvals: [] }; }),
     ]).then(function (parts) {
       parts[0].approvals = parts[1].approvals || [];
       renderImports(parts[0]);
     })
-      .catch(function () {
-        token = '';
-        localStorage.removeItem('settingsToken');
+      .catch(function (err) {
+        if (err && err.status === 401) { token = ''; localStorage.removeItem('settingsToken'); }
         document.getElementById('importsList').innerHTML =
           '<div class="card"><h3>Channels</h3><div class="meta">Channel management link expired. Send /settings to the bot for a new one.</div></div>';
       });
@@ -1184,8 +1183,10 @@ load();
     msg('Starting…');
     fetch('/api/admin/add-channel', {
       method: 'POST', headers: headers(), body: JSON.stringify({ channel: channel }),
-    }).then(function (r) { return r.json(); }).then(function (d) {
-      msg(d.message || 'Started.'); refresh();
+    }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+    .then(function (x) {
+      msg(x.ok ? (x.d.message || 'Started.') : 'Failed. Open a fresh /settings link from the bot.');
+      if (x.ok) refresh();
     }).catch(function () { msg('Failed. Open a fresh /settings link from the bot.'); });
   });
   document.getElementById('cancelImportBtn').addEventListener('click', function () {
@@ -1267,8 +1268,10 @@ self.addEventListener('fetch', (e) => {
   }
   if (url.pathname === '/api/tracks' || url.pathname === '/api/channels') {
     e.respondWith(fetch(e.request).then((res) => {
-      const copy = res.clone();
-      caches.open(SHELL).then((c) => c.put(e.request, copy));
+      if (res.ok) {
+        const copy = res.clone();
+        caches.open(SHELL).then((c) => c.put(e.request, copy));
+      }
       return res;
     }).catch(async () => (await caches.match(e.request)) ||
       new Response(JSON.stringify({ error: 'offline' }), { status: 503, headers: { 'content-type': 'application/json' } })));
