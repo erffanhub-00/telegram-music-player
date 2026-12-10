@@ -90,6 +90,15 @@ const STYLE = `
     border-top: 1px solid var(--line); }
   .chanrow:first-of-type { border-top: 0; }
   .meta { min-width: 0; flex: 1; }
+  .track .meta { display: flex; flex-direction: column; gap: 1px; overflow: hidden; }
+  .track .title, .track .sub, .track .info { display: block; }
+  .chanrow .pillbtn { flex: 1 1 150px; }
+  .chanrow label.meta { flex: 1 1 100%; display: flex; gap: 8px; align-items: center; }
+  .chanrow label.meta select { flex: 1; }
+  @media (max-width: 560px) {
+    .chanrow .pillbtn { flex: 1 1 100%; }
+    .track .iconbtn { width: 36px; height: 36px; }
+  }
   .title { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .track.active .title { color: var(--accent); }
   .sub { color: var(--muted); font-size: 13px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -836,9 +845,10 @@ load();
       html += '<div class="meta" style="margin-top:8px">No offline songs yet. Use the download button on any song.</div>';
     }
     html += '<div class="chanrow" style="border-top:0">' +
-      '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete all offline songs</button>' +
-      '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache</button>' +
-      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Restore hidden songs</button></div></div>';
+      '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete all offline songs from this device</button>' +
+      '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache (keeps offline songs)</button>' +
+      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show songs I hid on this device again</button></div>' +
+      '<div class="meta">Clearing the app cache only removes the saved page and song list; offline songs stay. Deleting offline songs removes the downloaded files from this device only — songs stay in the channel and player.</div></div>';
     el.innerHTML = html;
     el.querySelectorAll('[data-unoffline]').forEach(function (b) {
       b.addEventListener('click', async function () {
@@ -855,7 +865,7 @@ load();
       var keys = await caches.keys();
       await Promise.all(keys.filter(function (k) { return k !== 'offline-songs'; })
         .map(function (k) { return caches.delete(k); }));
-      alert('App cache cleared. Offline songs were kept.');
+      alert('App cache cleared. Your offline songs were kept.');
       renderStorage();
     });
     document.getElementById('restoreHidden').addEventListener('click', function () {
