@@ -225,8 +225,7 @@ export const PLAYER_HTML = `<!doctype html>
   <button id="installBtn" class="tab" style="display:none">Install app</button>
 </nav>
 <section id="settings" style="display:none">
-  <div id="settingsLocked" class="meta">Locked. Send <b>/settings</b> to the bot and open the private link it gives you.</div>
-  <div id="settingsBody" style="display:none">
+  <div id="settingsBody">
     <div class="searchbar" style="margin-top:10px">
       <input type="text" id="channelInput" placeholder="Channel ID (-100…), @name or post link" style="flex:1;background:none;border:0;color:var(--text);font-size:16px;outline:none">
       <button id="addChannelBtn" class="pillbtn">Add channel</button>
@@ -873,7 +872,6 @@ load();
     });
   }
   function renderImports(data) {
-    document.getElementById('settingsLocked').style.display = 'none';
     document.getElementById('settingsBody').style.display = 'block';
     var approvals = data.approvals || [];
     var nameOf = function (chatId) {
@@ -974,7 +972,12 @@ load();
     });
   }
   function refresh() {
-    if (!token) return;
+    if (!token) {
+      document.getElementById('importsList').innerHTML =
+        '<div class="card"><h3>Channels</h3><div class="meta">Channel management opens from the private link the bot sends for /settings — once per device.</div></div>';
+      renderStorage();
+      return;
+    }
     Promise.all([
       fetch('/api/admin/imports', { headers: headers() })
         .then(function (r) { if (!r.ok) throw new Error('locked'); return r.json(); }),
@@ -985,8 +988,9 @@ load();
       renderImports(parts[0]);
     })
       .catch(function () {
-        document.getElementById('settingsLocked').style.display = 'block';
-        document.getElementById('settingsBody').style.display = 'none';
+        document.getElementById('importsList').innerHTML =
+          '<div class="card"><h3>Channels</h3><div class="meta">Channel management link expired. Send /settings to the bot for a new one.</div></div>';
+        renderStorage();
       });
   }
   function showTab(settings) {
