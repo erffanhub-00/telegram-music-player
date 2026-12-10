@@ -1,68 +1,59 @@
 # Telegram Music Player
 
-**Turn a Telegram channel into a public web music player.**
+**Turn your Telegram channels into a web music player.**
 
 [فارسی](README_fa.md)
 
-Forward a song to your bot and it appears in your channel and on your
-player. Give the bot a channel ID and it imports every song from that
-channel. No MTProto session, no VPS, no file hosting bill: songs stay in
-Telegram, a Cloudflare Worker serves the player, and D1 stores only song
-metadata.
+Make the bot an admin in a channel and its songs appear in the player,
+indexed in place — nothing is copied or forwarded. No MTProto session, no
+VPS, no file-hosting bill: songs stay in Telegram, a Cloudflare Worker
+serves the player, and D1 stores only song metadata.
 
 ## How it works
 
-```text
-You ──forward a song──▶ Bot ──copy──▶ Your music channel ──index──▶ Player
-You ──channel ID──────▶ Bot ──import all songs, in batches───────▶ Player
-Anyone with the player link ──listen in the browser, no login─────▶ Player
-```
-
-- **Single song:** forward any post to the bot, or send it a `t.me/...`
-  post link. The bot copies it into your channel without a forward tag.
-- **Whole channel:** send the bot a channel ID (`-1001234567890`), an
-  `@username`, or a channel link. Every song is imported automatically in
-  batches of 50 posts, resuming where it left off. `/imports` shows
-  progress, `/cancelimport` stops it.
-- **Bot menu:** `/menu` (or `/start`) shows buttons for adding a channel,
-  import status, cancel, backfill, and stats. `/addchannel` asks for the
-  channel, then imports it. Ordinary bot replies delete themselves after
-  2 minutes; approval requests stay until you decide.
-- **Player:** public, English, mobile-first. Search, covers,
-  next/previous, shuffle, repeat, seeking, and lock-screen controls
-  (MediaSession). Anyone with the link can listen; only you can add songs.
+- **Add a channel:** in the bot (`/menu` → Add channel) or in the website
+  Settings tab, give the channel ID (`-1001234567890`), `@username`, or a
+  post link. The bot must be an admin in that channel. It finds the last
+  post itself and indexes every song, showing live progress with a
+  percentage in both the bot and the website.
+- **Categories:** each channel is its own category in the player.
+- **New songs:** posts added to an admin channel appear automatically.
+  Channels are also re-checked on a per-channel schedule (default every
+  6 hours, configurable in Settings) — incremental scans only read new
+  posts, and songs whose post was deleted are hidden automatically.
+- **Single song:** forward a post to the bot or send a `t.me/...` link.
+- **Player:** public and mobile-first, with search, covers, playlists,
+  favorites, queue, shuffle, repeat, seeking, download, view-in-channel,
+  and lock-screen controls. Anyone with the link can listen; only the
+  owner manages channels.
+- **Settings tab:** add/remove channels, per-channel auto-scan interval,
+  scan now / full rescan, import history, and duplicate decisions.
+  Unlock it with the private link the bot sends for `/settings`
+  (valid 24 hours).
 
 ## Duplicate protection
 
-Duplicates are checked in layers, before anything is copied:
-
-1. **Same source post** (forward origin or post link) — skipped.
-2. **Same file** (`file_unique_id`, with a unique database index), even
-   forwarded from a different channel — skipped.
+1. **Same source post** — skipped.
+2. **Same file** (`file_unique_id`), even from a different channel — skipped.
 3. **Same song already in flight** or awaiting approval — skipped.
-4. **Suspected duplicate** by song info — normalized title/performer
-   (including Persian/Arabic letter variants), duration, and size. These
-   are **never added automatically**: the bot shows the new and existing
-   song info with **Add anyway / Skip** buttons and waits for your decision.
-
-Link posts are inspected in a private dump chat before copying, so a
-duplicate never enters your channel.
+4. **Suspected duplicate** by normalized title/performer (including
+   Persian/Arabic variants), duration, and size — never added
+   automatically; you decide with **Add anyway / Skip** in the bot or in
+   the website Settings.
 
 ## Limitations
 
-- Songs over **20 MB** are copied to the channel but hidden in the player:
-  the hosted Telegram Bot API cannot download files larger than that.
-- Copying from a **private** source channel requires the bot to be an
-  admin there. For a public channel the bot tries without admin rights.
-- Whole-channel import scans post IDs in order; very large channels take
-  a while at one batch per minute.
+- Songs over **20 MB** stay hidden in the player: the hosted Telegram
+  Bot API cannot download files larger than that.
+- The bot must be an **admin** in every channel it indexes.
+- Playback streams from Telegram; the browser caches songs for 7 days.
 
 ## Quick start
 
-You need: a Telegram bot, a music channel, and a free Cloudflare account.
+You need a Telegram bot and a free Cloudflare account.
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and add it as an
-   admin to your music channel, with permission to post messages.
+   admin to your music channel.
 2. Clone this repo and create the D1 database:
 
    ```sh
@@ -71,9 +62,7 @@ You need: a Telegram bot, a music channel, and a free Cloudflare account.
    ```
 
 3. Copy `wrangler.toml.example` to `wrangler.toml` and fill in
-   `database_id`, `TARGET_CHANNEL_ID` (your channel's numeric ID),
-   `OWNER_ID` (your numeric Telegram user ID), and optionally
-   `DUMP_CHAT_ID`.
+   `database_id` and `OWNER_ID` (your numeric Telegram user ID).
 4. Set the secrets — never commit them:
 
    ```sh
@@ -92,8 +81,8 @@ You need: a Telegram bot, a music channel, and a free Cloudflare account.
      -d 'allowed_updates=["channel_post","edited_channel_post","message","callback_query"]'
    ```
 
-6. Forward a song to your bot, or send it a channel ID to import a whole
-   channel. Open your Worker URL to use the player.
+6. Send `/settings` to your bot, open the private link, and add your
+   channel in the Settings tab — or use `/menu` in the bot.
 
 ### Configuration
 
@@ -101,30 +90,26 @@ You need: a Telegram bot, a music channel, and a free Cloudflare account.
 | --- | --- | --- |
 | `BOT_TOKEN` | secret | Bot token from BotFather |
 | `WEBHOOK_SECRET` | secret | Shared secret Telegram sends with each webhook |
-| `ADMIN_SECRET` | secret | Protects the `/api/backfill` and `/api/migrate` endpoints |
-| `TARGET_CHANNEL_ID` | var | Numeric ID of your music channel |
-| `OWNER_ID` | var | Your numeric Telegram user ID; only you can feed the bot |
+| `ADMIN_SECRET` | secret | Signs website-settings links and protects admin APIs |
+| `OWNER_ID` | var | Your numeric Telegram user ID; only you can manage |
 | `DUMP_CHAT_ID` | var | Private chat used to inspect posts; defaults to your bot chat |
-| `DELETE_DUPLICATES` | var | `1` auto-deletes exact-duplicate posts made directly in the channel |
 
 ## Development
 
 ```sh
-npm test        # unit tests for track extraction and duplicate logic
+npm test        # unit tests
 npm run check   # syntax check
 ```
 
-The Worker is plain JavaScript with no dependencies:
-`src/worker.js` (routing, ingestion, streaming), `src/tracks.js`
-(track extraction and duplicate detection), `src/pages.js` (player UI).
+Plain JavaScript, no dependencies: `src/worker.js` (bot, API, streaming),
+`src/tracks.js` (extraction and duplicate detection), `src/pages.js` (UI).
 
 ## Security
 
-- Only the owner can add songs or approve suspected duplicates.
+- Only the owner can add channels or decide suspected duplicates.
 - The bot token never reaches the browser; audio is proxied by the Worker.
-- Webhooks are verified with a secret token; admin endpoints need
-  `ADMIN_SECRET`.
-- No MTProto user session is involved, so there is no account session to leak.
+- Webhooks are verified with a secret token; settings need a signed link.
+- No MTProto user session, so there is no account session to leak.
 
 ## License
 
