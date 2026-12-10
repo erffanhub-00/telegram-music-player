@@ -749,7 +749,7 @@ async function migrateRange(env, source, from, to) {
       else result.failed++;
     }
   }
-  await Promise.all([worker(), worker()]);
+  await Promise.all([worker(), worker(), worker()]);
   return result;
 }
 
@@ -790,8 +790,12 @@ async function probeLastPostId(env, source) {
     }
     return r.ok;
   };
-  if (!(await exists(1))) return 0;
-  let lo = 1, hi = 500;
+  let lo = 0;
+  for (const probe of [1, 10, 50, 100, 250]) {
+    if (await exists(probe)) { lo = probe; break; }
+  }
+  if (!lo) return 0;
+  let hi = Math.max(500, lo * 2);
   while (hi <= 200000 && (await exists(hi))) { lo = hi; hi *= 2; }
   while (hi - lo > 50) {
     const mid = Math.floor((lo + hi) / 2);
@@ -887,8 +891,16 @@ async function processImportBatch(env) {
     ).first();
     if (!job) return;
 
+    if (!job.last_id) {
+      const probed = await probeLastPostId(env, job.source_chat_id).catch(() => 0);
+      if (probed) {
+        await env.DB.prepare('UPDATE channel_imports SET last_id = ? WHERE id = ?')
+          .bind(probed, job.id).run();
+        job.last_id = probed;
+      }
+    }
     const from = job.next_id;
-    const to = job.last_id ? Math.min(job.last_id, from + 9) : from + 9;
+    const to = job.last_id ? Math.min(job.last_id, from + 19) : from + 19;
     const result = await migrateRange(env, job.source_chat_id, from, to);
     const found =
       result.added + result.copied_hidden + result.awaiting_approval +
@@ -896,7 +908,7 @@ async function processImportBatch(env) {
     const emptyBatches = found ? 0 : (job.empty_batches || 0) + 1;
     const done =
       (job.last_id && to >= job.last_id) ||
-      (!job.last_id && from > 1 && emptyBatches >= 10);
+      (!job.last_id && from > 1 && emptyBatches >= 5);
     const nothingWorked = from === 1 && found === 0;
 
     await env.DB.prepare(

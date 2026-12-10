@@ -189,7 +189,6 @@ export const PLAYER_HTML = `<!doctype html>
       <input type="text" id="channelInput" placeholder="Channel ID (-100…), @name or post link" style="flex:1;background:none;border:0;color:var(--text);font-size:16px;outline:none">
       <button id="addChannelBtn" class="pillbtn">Add channel</button>
     </div>
-    <div class="meta" style="margin-top:6px">The bot must be admin in that channel. Songs are indexed in place — nothing is copied.</div>
     <div id="settingsMsg" class="meta" style="margin-top:10px"></div>
     <div id="importsList" style="margin-top:12px"></div>
     <button id="cancelImportBtn" class="pillbtn" style="margin-top:10px">Cancel running import</button>
@@ -681,9 +680,9 @@ load();
         (job.percent === null ? ' · ' + job.scanned + ' posts scanned'
           : ' · ' + job.percent + '% (' + job.scanned + '/' + job.last_id + ')') +
         '<div class="bar"><div style="width:' + pct + '%"></div></div>' +
-        '<div class="meta">Added ' + job.added + ' · Hidden ' + job.hidden +
-        ' · Waiting approval ' + job.awaiting + ' · Duplicates ' + job.duplicates +
-        ' · Non-song ' + job.non_song + ' · Failed ' + job.failed + '</div></div>';
+        '<div class="meta">' + job.added + ' songs added' +
+        (job.awaiting ? ' · ' + job.awaiting + ' waiting approval' : '') +
+        (job.duplicates ? ' · ' + job.duplicates + ' duplicates' : '') + '</div></div>';
     });
     document.getElementById('importsList').innerHTML = html || '<div class="meta">No imports yet.</div>';
   }
