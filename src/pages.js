@@ -366,6 +366,28 @@ async function restorePlayback() {
 function showResume() {
   var b = document.getElementById('resumeBtn');
   if (b) b.style.display = 'block';
+  notifyResume();
+}
+async function notifyResume() {
+  try {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    var reg = await navigator.serviceWorker.ready;
+    var t = byId(currentId);
+    await reg.showNotification('Resume music?', {
+      body: t ? t.title : 'Tap Play to continue where you left off.',
+      icon: '/icon.svg', tag: 'resume-music',
+      actions: [{ action: 'play', title: '▶ Play' }],
+    });
+  } catch (e) {}
+}
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', function (e) {
+    if (e.data && e.data.type === 'resume-play') {
+      userPaused = false;
+      document.getElementById('resumeBtn').style.display = 'none';
+      audio.play();
+    }
+  });
 }
 document.addEventListener('visibilitychange', function () {
   var saved = store.get('playback', null);
@@ -892,6 +914,7 @@ load();
     html += '<div class="chanrow" style="border-top:0">' +
       '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete offline songs</button>' +
       '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache</button>' +
+      '<button class="pillbtn" id="enableNotify" style="background:#2a3042">Resume notification</button>' +
       '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show hidden songs</button></div>' +
       '<div class="meta">App cache = saved page only. Offline songs stay unless you delete them here.</div></div>';
     el.innerHTML = html;
@@ -912,6 +935,11 @@ load();
         .map(function (k) { return caches.delete(k); }));
       alert('App cache cleared. Your offline songs were kept.');
       renderStorage();
+    });
+    document.getElementById('enableNotify').addEventListener('click', async function () {
+      if (!('Notification' in window)) return alert('Notifications are not supported here.');
+      var p = await Notification.requestPermission();
+      alert(p === 'granted' ? 'Resume notifications are on.' : 'Notification permission was not granted.');
     });
     document.getElementById('restoreHidden').addEventListener('click', function () {
       hiddenIds = []; store.set('hiddenIds', hiddenIds); render(); renderStorage();
@@ -1088,12 +1116,19 @@ export const MANIFEST = JSON.stringify({
 });
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#00c2a8"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><path d="M208 352V160l144-32v176" fill="none" stroke="#fff" stroke-width="32" stroke-linejoin="round"/><circle cx="168" cy="352" r="48" fill="#fff"/><circle cx="312" cy="304" r="48" fill="#fff"/></svg>`;
 export const SERVICE_WORKER = `
-const SHELL = 'app-shell-v2';
+const SHELL = 'app-shell-v3';
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/manifest.webmanifest', '/icon.svg'])));
   self.skipWaiting();
 });
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    for (const c of list) { c.focus(); c.postMessage({ type: 'resume-play' }); return; }
+    return clients.openWindow('/');
+  }));
+});
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
