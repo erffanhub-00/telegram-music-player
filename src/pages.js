@@ -93,7 +93,12 @@ const STYLE = `
   .track .meta { display: flex; flex-direction: column; gap: 1px; overflow: hidden; }
   .track .title, .track .sub, .track .info { display: block; }
   .chanrow .pillbtn { flex: 1 1 130px; }
-  #settings { max-width: 720px; margin: 0 auto; }
+  #settings, #cacheTab { max-width: 720px; margin: 0 auto; }
+  #cacheTab .smallbtn { flex: 0 0 auto; padding: 7px 14px; font-size: 13px; }
+  #cacheTab .cache-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  #cacheTab .cache-actions .pillbtn { flex: 1 1 150px; }
+  .toggle-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; cursor: pointer; }
+  .toggle-row input { width: 20px; height: 20px; accent-color: var(--accent); flex: none; }
   #settings .searchbar { flex-wrap: wrap; }
   #settings .searchbar input { min-width: 0; }
   #settings .searchbar .pillbtn { flex: none; }
@@ -225,6 +230,7 @@ export const PLAYER_HTML = `<!doctype html>
 <header><h1>My Music<span class="dot">.</span></h1><span class="stats" id="stats"></span></header>
 <nav class="tabs">
   <button id="tabPlayer" class="tab on">Player</button>
+  <button id="tabCache" class="tab">Cache</button>
   <button id="tabSettings" class="tab">Settings</button>
   <button id="installBtn" class="tab" style="display:none">Install app</button>
 </nav>
@@ -237,9 +243,12 @@ export const PLAYER_HTML = `<!doctype html>
     </div>
     <div id="settingsMsg" class="meta" style="margin-top:10px"></div>
     <div id="importsList" style="margin-top:12px"></div>
-    <div id="storageCard" style="margin-top:12px"></div>
     <button id="cancelImportBtn" class="pillbtn" style="margin-top:10px;display:none;background:#2a3042">Cancel running scan</button>
   </div>
+</section>
+
+<section id="cacheTab" style="display:none">
+  <div id="cacheBody" style="margin-top:12px"></div>
 </section>
 
 <div id="playerTab">
@@ -590,12 +599,32 @@ function deleteSong(id) {
     hideLocally('Could not reach the server, so the song was only hidden on this device.');
   });
 }
-function playTrack(id, order) {
+async function fillSongCache(id, url) {
+  try {
+    var settings = await caches.open('cache-settings');
+    var flag = await settings.match('/__enabled');
+    if (flag && (await flag.text()) === '0') return;
+    var res = await fetch(url);
+    if (!res.ok) return;
+    var cache = await caches.open('songs-v1');
+    await cache.put(url, res);
+  } catch (e) {}
+}
+async function playTrack(id, order) {
   var t = byId(id);
   if (!t) return;
   currentId = id;
   if (order) playOrder = order;
-  audio.src = '/stream/' + encodeURIComponent(id);
+  var url = '/stream/' + encodeURIComponent(id);
+  var src = url;
+  try {
+    var cache = await caches.open('songs-v1');
+    var hit = await cache.match(url);
+    if (hit) src = URL.createObjectURL(await hit.blob());
+    else fillSongCache(id, url);
+  } catch (e) {}
+  if (currentId !== id) return;
+  audio.src = src;
   audio.playbackRate = speeds[speedIdx];
   audio.play().catch(function () {});
   document.getElementById('now').textContent = t.title;
@@ -829,40 +858,159 @@ load();
   function msg(text) { document.getElementById('settingsMsg').textContent = text; }
 
   function fmtMB(bytes) { return (bytes / 1048576).toFixed(1) + ' MB'; }
-  async function renderStorage() {
-    var el = document.getElementById('storageCard');
+
+  // ---------- Cache tab ----------
+  // Played songs are stored by the service worker in 'songs-v1'.
+  // Toggle: 'cache-settings' entry '/__enabled' absent (or not "0") = on.
+  async function cacheEnabled() {
+    try {
+      var c = await caches.open('cache-settings');
+      var hit = await c.match('/__enabled');
+      if (!hit) return true;
+      return (await hit.text()).trim() !== '0';
+    } catch (e) { return true; }
+  }
+  async function setCacheEnabled(on) {
+    var c = await caches.open('cache-settings');
+    if (on) await c.delete('/__enabled');
+    else await c.put('/__enabled', new Response('0'));
+  }
+  function cachedTrackId(request) {
+    try {
+      var path = new URL(request.url).pathname;
+      return decodeURIComponent(path.slice('/stream/'.length));
+    } catch (e) { return ''; }
+  }
+  async function renderCache() {
+    var el = document.getElementById('cacheBody');
     if (!el) return;
-    var estimate = '';
+    if (!allTracks.length) { try { await load(); } catch (e) {} }
+    var requests = [], enabled = true, estimate = '';
+    try {
+      var songCache = await caches.open('songs-v1');
+      requests = await songCache.keys();
+    } catch (e) {}
+    enabled = await cacheEnabled();
     try {
       if (navigator.storage && navigator.storage.estimate) {
         var est = await navigator.storage.estimate();
-        estimate = 'Browser storage used: ' + fmtMB(est.usage || 0) +
+        estimate = 'Browser storage: ' + fmtMB(est.usage || 0) +
           (est.quota ? ' of ' + fmtMB(est.quota) : '');
       }
     } catch (e) {}
-    var html = '<div class="card"><h3>Storage & cache</h3>' +
+
+    var entries = requests.map(function (req) {
+      var id = cachedTrackId(req);
+      return { req: req, id: id, track: byId(id) || null };
+    });
+    var totalSize = entries.reduce(function (n, e) {
+      return n + (e.track ? (e.track.file_size || 0) : 0);
+    }, 0);
+
+    // Per-channel breakdown: track id is "<channelId>:<messageId>".
+    var byChannel = {};
+    entries.forEach(function (e) {
+      var key = e.id.split(':')[0] || '';
+      if (!byChannel[key]) byChannel[key] = { count: 0, size: 0 };
+      byChannel[key].count += 1;
+      byChannel[key].size += e.track ? (e.track.file_size || 0) : 0;
+    });
+    function channelTitle(key) {
+      var c = channels.find(function (x) { return String(x.chat_id) === key; });
+      return c ? (c.title || c.username || 'Channel') : 'Other';
+    }
+
+    var html = '<div class="card"><h3>Song cache</h3>' +
+      '<div class="meta">' + entries.length + ' songs · ' + fmtMB(totalSize) + '</div>' +
       (estimate ? '<div class="meta">' + esc(estimate) + '</div>' : '') +
+      '<label class="toggle-row"><input type="checkbox" id="cacheToggle"' +
+      (enabled ? ' checked' : '') + '><span>Cache played songs</span></label>' +
+      '<div class="cache-actions">' +
+      '<button class="pillbtn" id="clearSongCache" style="background:#2a3042">Clear song cache</button>' +
+      '<button class="pillbtn" id="clearAppCache" style="background:#2a3042">Clear app cache</button>' +
+      '</div></div>';
+
+    var channelKeys = Object.keys(byChannel);
+    if (channelKeys.length) {
+      html += '<div class="card"><h3>By channel</h3>' + channelKeys.map(function (key) {
+        var g = byChannel[key];
+        return '<div class="chanrow"><div class="meta"><b dir="auto">' +
+          esc(channelTitle(key)) + '</b>' +
+          '<div class="sub">' + g.count + ' songs · ' + fmtMB(g.size) + '</div></div>' +
+          '<button class="pillbtn smallbtn" data-clear-channel="' + esc(key) +
+          '" style="background:#2a3042">Clear</button></div>';
+      }).join('') + '</div>';
+    }
+
+    html += '<div class="card"><h3>Cached songs</h3>';
+    if (!entries.length) {
+      html += '<div class="meta">Nothing cached yet. Play a song and it is saved here.</div>';
+    } else {
+      html += entries.map(function (e) {
+        var t = e.track;
+        return '<div class="chanrow"><div class="meta"><b dir="auto">' +
+          esc(t ? t.title : e.id) + '</b>' +
+          '<div class="sub" dir="auto">' +
+          esc(t ? (t.performer || 'Unknown artist') : 'Not in library') +
+          (t && t.file_size ? ' · ' + fmtMB(t.file_size) : '') + '</div></div>' +
+          '<button class="pillbtn smallbtn" data-remove-cached="' + esc(e.id) +
+          '" style="background:#2a3042">Remove</button></div>';
+      }).join('');
+    }
+    html += '</div>';
+
+    html += '<div class="card"><h3>This device</h3>' +
       '<div class="meta">Favorites: ' + favorites.length + ' · Playlists: ' +
-      Object.keys(playlists).length + ' · Hidden songs: ' + hiddenIds.length + '</div>';
-    html += '<div class="chanrow" style="border-top:0">' +
-      '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache</button>' +
+      Object.keys(playlists).length + ' · Hidden songs: ' + hiddenIds.length + '</div>' +
+      '<div class="cache-actions">' +
       '<button class="pillbtn" id="enableNotify" style="background:#2a3042">Resume notification</button>' +
-      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show hidden songs</button></div>' +
-      '<div class="meta">App cache = saved page and song list only.</div></div>';
+      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show hidden songs</button>' +
+      '</div></div>';
     el.innerHTML = html;
-    document.getElementById('clearCache').addEventListener('click', async function () {
+
+    document.getElementById('cacheToggle').addEventListener('change', async function () {
+      await setCacheEnabled(this.checked);
+    });
+    document.getElementById('clearSongCache').addEventListener('click', async function () {
+      if (!confirm('Delete all cached songs from this device?')) return;
+      await caches.delete('songs-v1');
+      renderCache();
+    });
+    document.getElementById('clearAppCache').addEventListener('click', async function () {
       var keys = await caches.keys();
-      await Promise.all(keys.map(function (k) { return caches.delete(k); }));
-      alert('App cache cleared.');
-      renderStorage();
+      await Promise.all(keys
+        .filter(function (k) { return k !== 'songs-v1' && k !== 'cache-settings'; })
+        .map(function (k) { return caches.delete(k); }));
+      alert('App cache cleared. Cached songs were kept.');
+      renderCache();
+    });
+    el.querySelectorAll('[data-clear-channel]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        var prefix = b.dataset.clearChannel + ':';
+        var cache = await caches.open('songs-v1');
+        await Promise.all(entries
+          .filter(function (e) { return e.id === b.dataset.clearChannel || e.id.startsWith(prefix); })
+          .map(function (e) { return cache.delete(e.req); }));
+        renderCache();
+      });
+    });
+    el.querySelectorAll('[data-remove-cached]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        var entry = entries.find(function (e) { return e.id === b.dataset.removeCached; });
+        if (entry) {
+          var cache = await caches.open('songs-v1');
+          await cache.delete(entry.req);
+        }
+        renderCache();
+      });
     });
     document.getElementById('enableNotify').addEventListener('click', async function () {
       if (!('Notification' in window)) return alert('Notifications are not supported here.');
-      var p = await Notification.requestPermission();
-      alert(p === 'granted' ? 'Resume notifications are on.' : 'Notification permission was not granted.');
+      var perm = await Notification.requestPermission();
+      alert(perm === 'granted' ? 'Resume notifications are on.' : 'Notification permission was not granted.');
     });
     document.getElementById('restoreHidden').addEventListener('click', function () {
-      hiddenIds = []; store.set('hiddenIds', hiddenIds); render(); renderStorage();
+      hiddenIds = []; store.set('hiddenIds', hiddenIds); render(); renderCache();
     });
   }
   function renderImports(data) {
@@ -929,7 +1077,6 @@ load();
     });
     html += '</details>';
     document.getElementById('importsList').innerHTML = html;
-    renderStorage();
 
     function post(path, body) {
       return fetch(path, { method: 'POST', headers: headers(), body: JSON.stringify(body) })
@@ -969,8 +1116,7 @@ load();
     if (!token) {
       document.getElementById('importsList').innerHTML =
         '<div class="card"><h3>Channels</h3><div class="meta">Open the bot /settings link once on this device to manage channels.</div></div>';
-      renderStorage();
-      return;
+        return;
     }
     Promise.all([
       fetch('/api/admin/imports', { headers: headers() })
@@ -984,20 +1130,23 @@ load();
       .catch(function () {
         document.getElementById('importsList').innerHTML =
           '<div class="card"><h3>Channels</h3><div class="meta">Channel management link expired. Send /settings to the bot for a new one.</div></div>';
-        renderStorage();
-      });
+          });
   }
-  function showTab(settings) {
-    panel.style.display = settings ? 'block' : 'none';
-    document.getElementById('playerTab').style.display = settings ? 'none' : 'block';
-    document.getElementById('tabSettings').classList.toggle('on', settings);
-    document.getElementById('tabPlayer').classList.toggle('on', !settings);
+  function showTab(name) {
+    panel.style.display = name === 'settings' ? 'block' : 'none';
+    document.getElementById('cacheTab').style.display = name === 'cache' ? 'block' : 'none';
+    document.getElementById('playerTab').style.display = name === 'player' ? 'block' : 'none';
+    document.getElementById('tabPlayer').classList.toggle('on', name === 'player');
+    document.getElementById('tabCache').classList.toggle('on', name === 'cache');
+    document.getElementById('tabSettings').classList.toggle('on', name === 'settings');
     if (timer) { clearInterval(timer); timer = null; }
-    if (settings) { refresh(); timer = setInterval(refresh, 5000); }
+    if (name === 'settings') { refresh(); timer = setInterval(refresh, 5000); }
+    if (name === 'cache') renderCache();
   }
-  document.getElementById('tabSettings').addEventListener('click', function () { showTab(true); });
-  document.getElementById('tabPlayer').addEventListener('click', function () { showTab(false); });
-  if (hashMatch) showTab(true);
+  document.getElementById('tabPlayer').addEventListener('click', function () { showTab('player'); });
+  document.getElementById('tabCache').addEventListener('click', function () { showTab('cache'); });
+  document.getElementById('tabSettings').addEventListener('click', function () { showTab('settings'); });
+  if (hashMatch) showTab('settings');
   document.getElementById('addChannelBtn').addEventListener('click', function () {
     var channel = document.getElementById('channelInput').value.trim();
     if (!channel) return msg('Enter a channel ID, @name or post link.');
@@ -1036,12 +1185,29 @@ export const MANIFEST = JSON.stringify({
 });
 export const ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c5cff"/><stop offset="1" stop-color="#00c2a8"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><path d="M208 352V160l144-32v176" fill="none" stroke="#fff" stroke-width="32" stroke-linejoin="round"/><circle cx="168" cy="352" r="48" fill="#fff"/><circle cx="312" cy="304" r="48" fill="#fff"/></svg>`;
 export const SERVICE_WORKER = `
-const SHELL = 'app-shell-v3';
+const SHELL = 'app-shell-v4';
+const SONGS = 'songs-v1';
+async function songCacheEnabled() {
+  try {
+    const settings = await caches.open('cache-settings');
+    const hit = await settings.match('/__enabled');
+    if (!hit) return true; // absent = enabled
+    return (await hit.text()).trim() !== '0';
+  } catch (err) {
+    return true;
+  }
+}
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(SHELL).then((c) => c.addAll(['/', '/manifest.webmanifest', '/icon.svg'])));
   self.skipWaiting();
 });
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) => e.waitUntil((async () => {
+  const keys = await caches.keys();
+  await Promise.all(keys
+    .filter((k) => k.startsWith('app-shell-') && k !== SHELL)
+    .map((k) => caches.delete(k)));
+  await self.clients.claim();
+})()));
 self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
@@ -1052,7 +1218,22 @@ self.addEventListener('notificationclick', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET') return;
-  if (url.pathname.startsWith('/stream/') || url.pathname.startsWith('/api/admin/')) return;
+  if (url.pathname.startsWith('/api/admin/')) return;
+  if (url.pathname.startsWith('/stream/')) {
+    // Only full requests are cached; Range requests pass through untouched.
+    if (e.request.headers.has('range')) return;
+    e.respondWith((async () => {
+      const cache = await caches.open(SONGS);
+      const hit = await cache.match(e.request);
+      if (hit) return hit;
+      const res = await fetch(e.request);
+      if (res.ok && (await songCacheEnabled())) {
+        await cache.put(e.request, res.clone());
+      }
+      return res;
+    })());
+    return;
+  }
   if (url.pathname === '/api/tracks' || url.pathname === '/api/channels') {
     e.respondWith(fetch(e.request).then((res) => {
       const copy = res.clone();
