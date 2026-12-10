@@ -93,6 +93,22 @@ does everything else: D1 database, secrets, deploy, and webhook.
 
 Then add the bot as admin in your channel and send `/setup` to it.
 
+### Installer bot (no computer needed)
+
+An installer bot can build everything for you inside Telegram: send it
+your bot token, your Cloudflare Account ID, and a Cloudflare API token
+(Workers Scripts Edit + D1 Edit), and it creates the D1 database,
+deploys the Worker on your account, sets the secrets and cron, and
+registers the webhook. If you opt in, it keeps your Cloudflare token
+AES-GCM encrypted and redeploys your player automatically whenever a
+new version lands on GitHub (`/stopupdates` deletes the stored token;
+`/update` updates on demand). Token messages are deleted from the chat,
+and your bot token is never stored after setup.
+
+The installer itself lives in [`installer/`](installer/) — deploy it
+once (its own bot from BotFather, a D1 database, and the `BOT_TOKEN`,
+`WEBHOOK_SECRET`, and `INSTALLER_KEY` secrets) and anyone can use it.
+
 ### Manual setup
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and add it as an
