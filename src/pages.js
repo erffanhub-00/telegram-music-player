@@ -228,6 +228,7 @@ export const PLAYER_HTML = `<!doctype html>
   <button id="tabSettings" class="tab">Settings</button>
   <button id="installBtn" class="tab" style="display:none">Install app</button>
 </nav>
+<button id="resumeBtn" class="pillbtn" style="display:none;width:100%;margin-top:10px;padding:14px">▶ Resume music</button>
 <section id="settings" style="display:none">
   <div id="settingsBody">
     <div class="searchbar" style="margin-top:10px">
@@ -343,7 +344,41 @@ async function load() {
     Math.floor((totalSec % 3600) / 60) + 'm';
   renderViews();
   render();
+  restorePlayback();
 }
+
+var userPaused = false;
+function savePlayback() {
+  if (!currentId) return;
+  store.set('playback', { id: currentId, time: audio.currentTime || 0,
+    playing: !audio.paused && !userPaused, order: playOrder });
+}
+async function restorePlayback() {
+  var saved = store.get('playback', null);
+  if (!saved || !byId(saved.id) || currentId) return;
+  await playTrack(saved.id, saved.order && saved.order.length ? saved.order : undefined);
+  var seekTo = function () { try { audio.currentTime = saved.time || 0; } catch (e) {} };
+  if (audio.readyState >= 1) seekTo();
+  else audio.addEventListener('loadedmetadata', seekTo, { once: true });
+  if (!saved.playing) { audio.pause(); return; }
+  try { await audio.play(); } catch (e) { showResume(); }
+}
+function showResume() {
+  var b = document.getElementById('resumeBtn');
+  if (b) b.style.display = 'block';
+}
+document.addEventListener('visibilitychange', function () {
+  var saved = store.get('playback', null);
+  if (!document.hidden && saved && saved.playing && audio.paused && !userPaused) {
+    audio.play().catch(showResume);
+  }
+});
+window.addEventListener('pageshow', function () {
+  var saved = store.get('playback', null);
+  if (saved && saved.playing && audio.paused && !userPaused && currentId) {
+    audio.play().catch(showResume);
+  }
+});
 
 function currentViewTracks() {
   var base;
@@ -701,7 +736,11 @@ function openNewPlaylist(addId) {
 
 // Controls
 var speeds = [1, 1.25, 1.5, 2, 0.75], speedIdx = 0;
+document.getElementById('resumeBtn').addEventListener('click', function () {
+  this.style.display = 'none'; userPaused = false; audio.play();
+});
 document.getElementById('play').addEventListener('click', function () {
+  userPaused = !audio.paused;
   if (!currentId) { if (viewTracks.length) playTrack(viewTracks[0].id, viewTracks.map(function (t) { return t.id; })); return; }
   if (audio.paused) audio.play(); else audio.pause();
 });
@@ -750,6 +789,7 @@ audio.addEventListener('play', function () {
 });
 audio.addEventListener('pause', function () {
   document.getElementById('playIcon').setAttribute('href', '#i-play');
+  savePlayback();
 });
 audio.addEventListener('ended', function () {
   if (repeatMode === 2) { audio.currentTime = 0; audio.play(); return; }
@@ -759,7 +799,9 @@ audio.addEventListener('ended', function () {
   if (repeatMode === 0 && i === order.length - 1 && !shuffle) return;
   step(1);
 });
+var lastSave = 0;
 audio.addEventListener('timeupdate', function () {
+  if (Date.now() - lastSave > 5000) { lastSave = Date.now(); savePlayback(); }
   document.getElementById('cur').textContent = fmt(audio.currentTime);
   document.getElementById('dur').textContent = fmt(audio.duration);
   var seek = document.getElementById('seek');
