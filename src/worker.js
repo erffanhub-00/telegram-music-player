@@ -232,20 +232,12 @@ async function handleOwnerMessage(env, message, origin = '') {
         `${origin}/#settings=${token}`,
     );
   }
-  if (command === '/player') {
-    return reply('Open your player from the link you deployed this Worker to.');
-  }
-
   // After /addchannel, the next plain message is the channel reference.
   if (text && !text.startsWith('/') && (await getBotState(env, 'awaiting_channel'))) {
     await clearBotState(env, 'awaiting_channel');
     return startChannelImport(env, text, reply);
   }
   if (text === '/imports') return reply(await importStatusText(env));
-  if (/^\/backfill(\s|$)/i.test(text)) {
-    await setBotState(env, 'awaiting_channel', '1', 600);
-    return reply('Send me the channel to scan: its ID (-100...), @name, or a post link from it.');
-  }
   if (text === '/cancelimport') return cancelImports(env, reply);
   if (/^\/import(\s|$)/i.test(text) || parseChannelRef(text)) {
     return startChannelImport(env, text.replace(/^\/import\s*/i, ''), reply);
@@ -442,24 +434,17 @@ async function indexInPlace(env, { track, sourceKeys, copyFrom, dedupeKey, reply
 
 // Owner tapped Add anyway / Skip on a suspected duplicate.
 const MENU_TEXT =
-  '🎵 Music bot menu\n\n' +
-  '• Forward a song here to add it to the player.\n' +
-  '• Add a channel (bot must be admin there) to index all its songs in place.\n' +
-  '• Suspected duplicates always wait for your approval.';
+  '🎵 Music bot\n\n' +
+  'Forward a song to add it, or add a channel (bot must be admin there).';
 
 function menuKeyboard() {
   return {
     inline_keyboard: [
       [{ text: '➕ Add channel', callback_data: 'menu:addchannel' }],
       [
-        { text: '📥 Import status', callback_data: 'menu:imports' },
-        { text: '⛔ Cancel import', callback_data: 'menu:cancelimport' },
+        { text: '📥 Status', callback_data: 'menu:imports' },
+        { text: '⚙️ Settings', callback_data: 'menu:settings' },
       ],
-      [
-        { text: '🔄 Scan channel', callback_data: 'menu:backfill' },
-        { text: '📊 Stats', callback_data: 'menu:stats' },
-      ],
-      [{ text: '⚙️ Website settings', callback_data: 'menu:settings' }],
     ],
   };
 }
@@ -541,10 +526,6 @@ async function handleMenuCallback(env, callback) {
   if (action === 'stats') return reply(await botStatsText(env));
   if (action === 'settings') {
     return reply('Send /settings and I will give you a private settings link for the website.');
-  }
-  if (action === 'backfill') {
-    await setBotState(env, 'awaiting_channel', '1', 600);
-    return reply('Send me the channel to scan: its ID (-100...), @name, or a post link from it.');
   }
   return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
 }
