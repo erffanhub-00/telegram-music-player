@@ -70,7 +70,8 @@ const STYLE = `
   .iconbtn { background: var(--surface); border: 1px solid var(--border); color: var(--text);
     border-radius: 12px; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .pillbtn { background: var(--accent); color: #fff; border: 0; border-radius: 999px;
-    padding: 8px 16px; font-size: 14px; cursor: pointer; flex: none; }
+    white-space: normal; text-align: center; line-height: 1.35; flex: 1 1 auto;
+    padding: 8px 16px; font-size: 14px; cursor: pointer; }
   .bar { height: 8px; background: var(--surface2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
   .bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .5s; }
   .tabs { display: flex; gap: 6px; margin-top: 16px; background: var(--surface);
@@ -223,6 +224,7 @@ export const PLAYER_HTML = `<!doctype html>
     </div>
     <div id="settingsMsg" class="meta" style="margin-top:10px"></div>
     <div id="importsList" style="margin-top:12px"></div>
+    <div id="storageCard" style="margin-top:12px"></div>
     <button id="cancelImportBtn" class="pillbtn" style="margin-top:10px;display:none;background:#2a3042">Cancel running scan</button>
   </div>
 </section>
@@ -803,6 +805,63 @@ load();
   var timer = null;
   function headers() { return { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' }; }
   function msg(text) { document.getElementById('settingsMsg').textContent = text; }
+
+  function fmtMB(bytes) { return (bytes / 1048576).toFixed(1) + ' MB'; }
+  async function renderStorage() {
+    var el = document.getElementById('storageCard');
+    if (!el) return;
+    var offline = allTracks.filter(function (t) { return isOffline(t.id); });
+    var offlineBytes = offline.reduce(function (n, t) { return n + (t.file_size || 0); }, 0);
+    var estimate = '';
+    try {
+      if (navigator.storage && navigator.storage.estimate) {
+        var est = await navigator.storage.estimate();
+        estimate = 'Browser storage used: ' + fmtMB(est.usage || 0) +
+          (est.quota ? ' of ' + fmtMB(est.quota) : '');
+      }
+    } catch (e) {}
+    var html = '<div class="card"><h3>Storage & cache</h3>' +
+      '<div class="meta">Offline songs: ' + offline.length + ' · ' + fmtMB(offlineBytes) + '</div>' +
+      (estimate ? '<div class="meta">' + esc(estimate) + '</div>' : '') +
+      '<div class="meta">Favorites: ' + favorites.length + ' · Playlists: ' +
+      Object.keys(playlists).length + ' · Hidden songs: ' + hiddenIds.length + '</div>';
+    if (offline.length) {
+      html += offline.map(function (t) {
+        return '<div class="chanrow"><div class="meta"><b dir="auto">' + esc(t.title) + '</b>' +
+          '<div class="sub" dir="auto">' + esc(t.performer || 'Unknown artist') + ' · ' +
+          fmtMB(t.file_size || 0) + '</div></div>' +
+          '<button class="pillbtn" data-unoffline="' + esc(t.id) + '" style="background:#2a3042">Remove</button></div>';
+      }).join('');
+    } else {
+      html += '<div class="meta" style="margin-top:8px">No offline songs yet. Use the download button on any song.</div>';
+    }
+    html += '<div class="chanrow" style="border-top:0">' +
+      '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete all offline songs</button>' +
+      '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache</button>' +
+      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Restore hidden songs</button></div></div>';
+    el.innerHTML = html;
+    el.querySelectorAll('[data-unoffline]').forEach(function (b) {
+      b.addEventListener('click', async function () {
+        await removeOffline(b.dataset.unoffline); renderStorage();
+      });
+    });
+    document.getElementById('clearOffline').addEventListener('click', async function () {
+      if (!confirm('Delete all offline songs from this device?')) return;
+      await caches.delete('offline-songs');
+      offlineIds = []; store.set('offlineIds', offlineIds);
+      renderViews(); render(); renderStorage();
+    });
+    document.getElementById('clearCache').addEventListener('click', async function () {
+      var keys = await caches.keys();
+      await Promise.all(keys.filter(function (k) { return k !== 'offline-songs'; })
+        .map(function (k) { return caches.delete(k); }));
+      alert('App cache cleared. Offline songs were kept.');
+      renderStorage();
+    });
+    document.getElementById('restoreHidden').addEventListener('click', function () {
+      hiddenIds = []; store.set('hiddenIds', hiddenIds); render(); renderStorage();
+    });
+  }
   function renderImports(data) {
     document.getElementById('settingsLocked').style.display = 'none';
     document.getElementById('settingsBody').style.display = 'block';
@@ -868,6 +927,7 @@ load();
     });
     html += '</details>';
     document.getElementById('importsList').innerHTML = html;
+    renderStorage();
 
     function post(path, body) {
       return fetch(path, { method: 'POST', headers: headers(), body: JSON.stringify(body) })
