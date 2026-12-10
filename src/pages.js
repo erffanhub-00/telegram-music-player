@@ -92,7 +92,11 @@ const STYLE = `
   .meta { min-width: 0; flex: 1; }
   .track .meta { display: flex; flex-direction: column; gap: 1px; overflow: hidden; }
   .track .title, .track .sub, .track .info { display: block; }
-  .chanrow .pillbtn { flex: 1 1 150px; }
+  .chanrow .pillbtn { flex: 1 1 130px; }
+  #settings { max-width: 720px; margin: 0 auto; }
+  #settings .searchbar { flex-wrap: wrap; }
+  #settings .searchbar input { min-width: 0; }
+  #settings .searchbar .pillbtn { flex: none; }
   .chanrow label.meta { flex: 1 1 100%; display: flex; gap: 8px; align-items: center; }
   .chanrow label.meta select { flex: 1; }
   @media (max-width: 560px) {
@@ -635,9 +639,9 @@ function openAddSheet(id) {
     '<h2 dir="auto">' + esc(t.title) + '</h2><div class="sub" dir="auto">' + esc(t.performer || '') + ' · ' + esc(infoLine(t)) + '</div>' +
     '<button class="row" id="sheetQueue"><svg width="18" height="18"><use href="#i-list"/></svg> Play next (queue)</button>' +
     '<button class="row" id="sheetOffline"><svg width="18" height="18"><use href="#i-download"/></svg> ' +
-      (isOffline(id) ? 'Remove from offline folder' : 'Save to offline folder (no internet later)') + '</button>' +
+      (isOffline(id) ? 'Remove offline' : 'Save offline') + '</button>' +
     '<a class="row" href="/download/' + encodeURIComponent(id) + '"><svg width="18" height="18"><use href="#i-download"/></svg> Download as file</a>' +
-    '<button class="row" id="sheetDelete" style="color:#ff8fa3"><svg width="18" height="18"><use href="#i-trash"/></svg> Delete song from player</button>' +
+    '<button class="row" id="sheetDelete" style="color:#ff8fa3"><svg width="18" height="18"><use href="#i-trash"/></svg> Delete song</button>' +
     (channelLink(t)
       ? '<a class="row" href="' + channelLink(t) + '" target="_blank" rel="noopener"><svg width="18" height="18"><use href="#i-external"/></svg> View in Telegram channel</a>'
       : '') +
@@ -844,10 +848,10 @@ load();
       html += '<div class="meta" style="margin-top:8px">No offline songs yet. Use the download button on any song.</div>';
     }
     html += '<div class="chanrow" style="border-top:0">' +
-      '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete all offline songs from this device</button>' +
-      '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache (keeps offline songs)</button>' +
-      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show songs I hid on this device again</button></div>' +
-      '<div class="meta">Clearing the app cache only removes the saved page and song list; offline songs stay. Deleting offline songs removes the downloaded files from this device only — songs stay in the channel and player.</div></div>';
+      '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete offline songs</button>' +
+      '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache</button>' +
+      '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show hidden songs</button></div>' +
+      '<div class="meta">App cache = saved page only. Offline songs stay unless you delete them here.</div></div>';
     el.innerHTML = html;
     el.querySelectorAll('[data-unoffline]').forEach(function (b) {
       b.addEventListener('click', async function () {
@@ -855,7 +859,7 @@ load();
       });
     });
     document.getElementById('clearOffline').addEventListener('click', async function () {
-      if (!confirm('Delete all offline songs from this device?')) return;
+      if (!confirm('Delete offline songs?')) return;
       await caches.delete('offline-songs');
       offlineIds = []; store.set('offlineIds', offlineIds);
       renderViews(); render(); renderStorage();
@@ -911,16 +915,16 @@ load();
           job.added + ' new songs</div>';
       }
       html += '<div class="chanrow" style="border-top:0;padding-top:2px">' +
-        '<label class="meta">Auto-check for new songs ' +
+        '<label class="meta">Auto-check ' +
         '<select data-interval="' + esc(c.chat_id) + '">' +
         [[1,'every hour'],[6,'every 6 hours'],[12,'every 12 hours'],[24,'daily'],[0,'off']]
           .map(function (o) {
             return '<option value="' + o[0] + '"' +
               (Number(c.scan_interval_hours) === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
           }).join('') + '</select></label>' +
-        '<button class="pillbtn" data-rescan="' + esc(c.chat_id) + '">Scan new songs now</button>' +
-        '<button class="pillbtn" data-full="' + esc(c.chat_id) + '" style="background:#2a3042">Full rescan — check everything</button>' +
-        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#2a3042">Remove channel</button></div>';
+        '<button class="pillbtn" data-rescan="' + esc(c.chat_id) + '">Scan new</button>' +
+        '<button class="pillbtn" data-full="' + esc(c.chat_id) + '" style="background:#2a3042">Full rescan</button>' +
+        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#2a3042">Remove</button></div>';
     });
     html += '</div>';
     html += '<details class="card"><summary style="cursor:pointer;font-weight:650">History</summary>';
@@ -974,7 +978,7 @@ load();
   function refresh() {
     if (!token) {
       document.getElementById('importsList').innerHTML =
-        '<div class="card"><h3>Channels</h3><div class="meta">Channel management opens from the private link the bot sends for /settings — once per device.</div></div>';
+        '<div class="card"><h3>Channels</h3><div class="meta">Open the bot's /settings link once on this device to manage channels.</div></div>';
       renderStorage();
       return;
     }
