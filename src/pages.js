@@ -59,6 +59,12 @@ const STYLE = `
     display: flex; align-items: center; justify-content: center;
     font-size: 20px; font-weight: 700; color: #fff;
   }
+  .iconbtn { background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    border-radius: 12px; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+  .pillbtn { background: var(--accent); color: #fff; border: 0; border-radius: 999px;
+    padding: 8px 16px; font-size: 14px; cursor: pointer; flex: none; }
+  .bar { height: 8px; background: var(--surface2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), #ff7a59); transition: width .5s; }
   .meta { min-width: 0; flex: 1; }
   .title { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .track.active .title { color: var(--accent); }
@@ -162,6 +168,7 @@ const ICONS = `
   <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 5h5v5M19 5l-7 7M19 14v5H5V5h5"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4 3a2 2 0 0 1-2.9 2L15 18.6a7 7 0 0 1-2-.8l-.5 1.7a2 2 0 0 1-3.8 0L8.2 17.8a7 7 0 0 1-2 .8l-1.5 1.4a2 2 0 0 1-2.9-2L3.2 16a7 7 0 0 1 0-2.3L1.8 12.3a2 2 0 0 1 0-3.8L3.2 7.2a7 7 0 0 1 0-2.3L1.8 3.5A2 2 0 0 1 4.7 1.5L6.2 3a7 7 0 0 1 2 .8l.5-1.7a2 2 0 0 1 3.8 0l.5 1.7a7 7 0 0 1 2-.8l1.5-1.5a2 2 0 0 1 2.9 2L18.8 4.9a7 7 0 0 1 0 2.3l1.4 1.3a2 2 0 0 1 0 3.8l-1.4 1.4a7 7 0 0 1 0 2.3l1.4 1.4a2 2 0 0 1-.2 2.6Z" transform="scale(.92) translate(1 1)"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M9 7V5h6v2m-8 0 1 13h8l1-13"/></symbol>
 </svg>`;
 
@@ -172,7 +179,22 @@ export const PLAYER_HTML = `<!doctype html>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ff3b5c'/%3E%3Cstop offset='1' stop-color='%23ff7a59'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M26 44V20l18-4v22' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3Ccircle cx='21' cy='44' r='6' fill='white'/%3E%3Ccircle cx='39' cy='38' r='6' fill='white'/%3E%3C/svg%3E">
 <style>${STYLE}</style></head>
 <body>${ICONS}<main>
-<header><h1>My Music<span class="dot">.</span></h1><span class="stats" id="stats"></span></header>
+<header><h1>My Music<span class="dot">.</span></h1><span class="stats" id="stats"></span>
+<button id="settingsBtn" class="iconbtn" style="margin-left:auto" title="Settings" aria-label="Settings"><svg width="20" height="20"><use href="#i-gear"/></svg></button></header>
+<section id="settings" style="display:none">
+  <h2 style="margin:18px 0 8px;font-size:18px">Settings</h2>
+  <div id="settingsLocked" class="meta">Locked. Send <b>/settings</b> to the bot and open the private link it gives you.</div>
+  <div id="settingsBody" style="display:none">
+    <div class="searchbar" style="margin-top:10px">
+      <input type="text" id="channelInput" placeholder="Channel ID (-100…), @name or post link" style="flex:1;background:none;border:0;color:var(--text);font-size:16px;outline:none">
+      <button id="addChannelBtn" class="pillbtn">Add channel</button>
+    </div>
+    <div class="meta" style="margin-top:6px">The bot must be admin in that channel. Songs are indexed in place — nothing is copied.</div>
+    <div id="settingsMsg" class="meta" style="margin-top:10px"></div>
+    <div id="importsList" style="margin-top:12px"></div>
+    <button id="cancelImportBtn" class="pillbtn" style="margin-top:10px">Cancel running import</button>
+  </div>
+</section>
 
 <div class="searchbar">
   <svg width="20" height="20"><use href="#i-search"/></svg>
@@ -635,4 +657,66 @@ if ('mediaSession' in navigator) {
   } catch (e) {}
 }
 load();
+
+// ---------- Settings panel (owner only, token from bot /settings link) ----------
+(function () {
+  var hashMatch = location.hash.match(/settings=([0-9]+\.[a-f0-9]+)/);
+  if (hashMatch) {
+    localStorage.setItem('settingsToken', hashMatch[1]);
+    history.replaceState(null, '', location.pathname);
+  }
+  var token = localStorage.getItem('settingsToken') || '';
+  var panel = document.getElementById('settings');
+  var timer = null;
+  function headers() { return { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' }; }
+  function msg(text) { document.getElementById('settingsMsg').textContent = text; }
+  function renderImports(data) {
+    document.getElementById('settingsLocked').style.display = 'none';
+    document.getElementById('settingsBody').style.display = 'block';
+    var html = '<div class="meta">Library: ' + data.library.visible + ' songs, ' +
+      data.library.hidden + ' hidden</div>';
+    data.imports.forEach(function (job) {
+      var pct = job.percent === null ? 0 : job.percent;
+      html += '<div style="margin-top:12px"><b>' + esc(job.source) + '</b> · ' + esc(job.status) +
+        (job.percent === null ? ' · ' + job.scanned + ' posts scanned'
+          : ' · ' + job.percent + '% (' + job.scanned + '/' + job.last_id + ')') +
+        '<div class="bar"><div style="width:' + pct + '%"></div></div>' +
+        '<div class="meta">Added ' + job.added + ' · Hidden ' + job.hidden +
+        ' · Waiting approval ' + job.awaiting + ' · Duplicates ' + job.duplicates +
+        ' · Non-song ' + job.non_song + ' · Failed ' + job.failed + '</div></div>';
+    });
+    document.getElementById('importsList').innerHTML = html || '<div class="meta">No imports yet.</div>';
+  }
+  function refresh() {
+    if (!token) return;
+    fetch('/api/admin/imports', { headers: headers() })
+      .then(function (r) { if (!r.ok) throw new Error('locked'); return r.json(); })
+      .then(renderImports)
+      .catch(function () {
+        document.getElementById('settingsLocked').style.display = 'block';
+        document.getElementById('settingsBody').style.display = 'none';
+      });
+  }
+  document.getElementById('settingsBtn').addEventListener('click', function () {
+    var open = panel.style.display === 'none';
+    panel.style.display = open ? 'block' : 'none';
+    if (open) { refresh(); timer = setInterval(refresh, 5000); }
+    else if (timer) clearInterval(timer);
+  });
+  if (hashMatch) document.getElementById('settingsBtn').click();
+  document.getElementById('addChannelBtn').addEventListener('click', function () {
+    var channel = document.getElementById('channelInput').value.trim();
+    if (!channel) return msg('Enter a channel ID, @name or post link.');
+    msg('Starting…');
+    fetch('/api/admin/add-channel', {
+      method: 'POST', headers: headers(), body: JSON.stringify({ channel: channel }),
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      msg(d.message || 'Started.'); refresh();
+    }).catch(function () { msg('Failed. Open a fresh /settings link from the bot.'); });
+  });
+  document.getElementById('cancelImportBtn').addEventListener('click', function () {
+    fetch('/api/admin/cancel-import', { method: 'POST', headers: headers(), body: '{}' })
+      .then(function (r) { return r.json(); }).then(function (d) { msg(d.message || ''); refresh(); });
+  });
+})();
 </script></body></html>`;

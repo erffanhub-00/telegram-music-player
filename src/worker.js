@@ -39,6 +39,25 @@ export default {
         if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
         return backfill(request, env);
       }
+      if (url.pathname.startsWith('/api/admin/')) {
+        if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
+        if (url.pathname === '/api/admin/imports') return adminImports(env);
+        if (url.pathname === '/api/admin/add-channel' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const messages = [];
+          await startChannelImport(env, String(body.channel || ''), async (text) => {
+            messages.push(text);
+            return { ok: true };
+          });
+          return json({ ok: true, message: messages.join('\n') });
+        }
+        if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
+          const messages = [];
+          await cancelImports(env, async (text) => { messages.push(text); return { ok: true }; });
+          return json({ ok: true, message: messages.join('\n') });
+        }
+        return json({ error: 'not found' }, 404);
+      }
       if (url.pathname === '/api/migrate' && request.method === 'POST') {
         if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
         return migrate(request, env);
@@ -88,7 +107,7 @@ async function handleWebhook(request, env) {
   // Only the owner can feed the bot, so nobody else can post into the channel.
   const message = update.message;
   if (message && env.OWNER_ID && String(message.from?.id) === String(env.OWNER_ID)) {
-    await handleOwnerMessage(env, message).catch(async (err) => {
+    await handleOwnerMessage(env, message, new URL(request.url).origin).catch(async (err) => {
       console.error(err);
       await telegram(env, 'sendMessage', {
         chat_id: message.chat.id,
@@ -103,7 +122,7 @@ async function handleWebhook(request, env) {
 // channel. Every song goes through the same duplicate pipeline before it is
 // copied into the target channel; suspected duplicates are never copied
 // until the owner approves them with the inline buttons.
-async function handleOwnerMessage(env, message) {
+async function handleOwnerMessage(env, message, origin = '') {
   const reply = async (text, extra = {}) => {
     const sent = await telegram(env, 'sendMessage', { chat_id: message.chat.id, text, ...extra });
     // Keep the chat clean: ordinary bot replies delete themselves after
@@ -128,6 +147,13 @@ async function handleOwnerMessage(env, message) {
     );
   }
   if (command === '/stats') return reply(await botStatsText(env));
+  if (command === '/settings') {
+    const token = await makeSettingsToken(env);
+    return reply(
+      '⚙️ Website settings (link works for 24 hours):\n' +
+        `${origin}/#settings=${token}`,
+    );
+  }
   if (command === '/player') {
     return reply('Open your player from the link you deployed this Worker to.');
   }
@@ -363,6 +389,7 @@ function menuKeyboard() {
         { text: '🔄 Scan channel', callback_data: 'menu:backfill' },
         { text: '📊 Stats', callback_data: 'menu:stats' },
       ],
+      [{ text: '⚙️ Website settings', callback_data: 'menu:settings' }],
     ],
   };
 }
@@ -442,6 +469,9 @@ async function handleMenuCallback(env, callback) {
   if (action === 'imports') return reply(await importStatusText(env));
   if (action === 'cancelimport') return cancelImports(env, reply);
   if (action === 'stats') return reply(await botStatsText(env));
+  if (action === 'settings') {
+    return reply('Send /settings and I will give you a private settings link for the website.');
+  }
   if (action === 'backfill') {
     await setBotState(env, 'awaiting_channel', '1', 600);
     return reply('Send me the channel to scan: its ID (-100...), @name, or a post link from it.');
@@ -1085,8 +1115,50 @@ async function telegram(env, method, payload) {
 // ---------- Admin check (backfill scan only; the player is public) ----------
 
 async function isAdmin(request, env) {
+  if (!env.ADMIN_SECRET) return false;
   const given = request.headers.get('x-admin-secret') || '';
-  return Boolean(env.ADMIN_SECRET) && (await safeEqual(given, env.ADMIN_SECRET));
+  if (given && (await safeEqual(given, env.ADMIN_SECRET))) return true;
+  const auth = request.headers.get('authorization') || '';
+  if (auth.startsWith('Bearer ')) return verifySettingsToken(env, auth.slice(7));
+  return false;
+}
+
+async function hmacHex(secret, text) {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(text));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function makeSettingsToken(env) {
+  const exp = Math.floor(Date.now() / 1000) + 86400;
+  return `${exp}.${await hmacHex(env.ADMIN_SECRET, String(exp))}`;
+}
+async function verifySettingsToken(env, token) {
+  const [exp, sig] = String(token).split('.');
+  if (!exp || !sig || Number(exp) < Date.now() / 1000) return false;
+  return safeEqual(sig, await hmacHex(env.ADMIN_SECRET, exp));
+}
+async function adminImports(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT * FROM channel_imports ORDER BY created_at DESC LIMIT 10',
+  ).all();
+  const statsRow = await env.DB.prepare(
+    'SELECT SUM(hidden = 0) AS visible, SUM(hidden = 1) AS hidden FROM tracks',
+  ).first();
+  return json({
+    imports: results.map((job) => ({
+      source: job.source_chat_id, status: job.status,
+      scanned: Math.max(0, job.next_id - 1), last_id: job.last_id,
+      percent: job.last_id
+        ? Math.min(100, Math.floor(((job.next_id - 1) / job.last_id) * 100)) : null,
+      added: job.added, hidden: job.copied_hidden,
+      awaiting: job.awaiting_approval, duplicates: job.skipped_exact,
+      non_song: job.skipped_non_audio, failed: job.failed,
+    })),
+    library: { visible: statsRow?.visible || 0, hidden: statsRow?.hidden || 0 },
+  });
 }
 
 async function safeEqual(a, b) {
