@@ -89,3 +89,11 @@ CREATE TABLE IF NOT EXISTS bot_messages (
   delete_at INTEGER NOT NULL,
   PRIMARY KEY (chat_id, message_id)
 );
+
+-- Channels the bot indexes (category per channel in the player).
+CREATE TABLE IF NOT EXISTS channels (
+  chat_id TEXT PRIMARY KEY,
+  title TEXT,
+  username TEXT,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);

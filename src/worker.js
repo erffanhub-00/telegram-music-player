@@ -24,7 +24,6 @@ import {
 } from './tracks.js';
 import { PLAYER_HTML } from './pages.js';
 
-const targetChannelId = (env) => env.TARGET_CHANNEL_ID || env.CHANNEL_ID;
 
 export default {
   async fetch(request, env) {
@@ -34,11 +33,8 @@ export default {
       if (url.pathname === '/') return html(PLAYER_HTML);
 
       if (url.pathname === '/api/tracks') return listTracks(url, env);
+      if (url.pathname === '/api/channels') return listChannels(env);
       if (url.pathname === '/api/stats') return stats(env);
-      if (url.pathname === '/api/backfill' && request.method === 'POST') {
-        if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
-        return backfill(request, env);
-      }
       if (url.pathname.startsWith('/api/admin/')) {
         if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
         if (url.pathname === '/api/admin/imports') return adminImports(env);
@@ -51,16 +47,24 @@ export default {
           });
           return json({ ok: true, message: messages.join('\n') });
         }
+        if (url.pathname === '/api/admin/remove-channel' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const chatId = String(body.channel || '');
+          await env.DB.prepare("DELETE FROM tracks WHERE source_key LIKE ? ESCAPE '\\'")
+            .bind(chatId.replace(/[%_\\]/g, '\\$&') + ':%').run();
+          await env.DB.prepare('DELETE FROM ingest_sources WHERE source_key LIKE ?')
+            .bind(chatId + ':%').run();
+          await env.DB.prepare('DELETE FROM channel_imports WHERE source_chat_id = ?')
+            .bind(chatId).run();
+          await env.DB.prepare('DELETE FROM channels WHERE chat_id = ?').bind(chatId).run();
+          return json({ ok: true, message: 'Channel removed from the player.' });
+        }
         if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
           const messages = [];
           await cancelImports(env, async (text) => { messages.push(text); return { ok: true }; });
           return json({ ok: true, message: messages.join('\n') });
         }
         return json({ error: 'not found' }, 404);
-      }
-      if (url.pathname === '/api/migrate' && request.method === 'POST') {
-        if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
-        return migrate(request, env);
       }
 
       const streamMatch = url.pathname.match(/^\/stream\/(.+)$/);
@@ -99,6 +103,7 @@ async function handleWebhook(request, env) {
   const post = update.channel_post || update.edited_channel_post;
   if (post) {
     // Any channel where the bot is admin: index songs in place.
+    await rememberChannel(env, post.chat);
     const track = extractTrack(post, channelSourceKey(post));
     if (track) await indexTrack(env, track, post.message_id);
     return json({ ok: true });
@@ -165,17 +170,8 @@ async function handleOwnerMessage(env, message, origin = '') {
   }
   if (text === '/imports') return reply(await importStatusText(env));
   if (/^\/backfill(\s|$)/i.test(text)) {
-    const [, fromRaw, toRaw] = text.split(/\s+/);
-    const from = Number(fromRaw) || 1;
-    const to = Number(toRaw) || from + 49;
-    if (from < 1 || to < from || to - from > 49) {
-      return reply('Use /backfill <from> <to>, at most 50 posts.');
-    }
-    const result = await scanTargetRange(env, from, to);
-    return reply(
-      `Backfill done: ${result.added} added, ${result.hidden} hidden, ` +
-        `${result.duplicates} duplicates, ${result.skipped} skipped, ${result.failed} failed.`,
-    );
+    await setBotState(env, 'awaiting_channel', '1', 600);
+    return reply('Send me the channel to scan: its ID (-100...), @name, or a post link from it.');
   }
   if (text === '/cancelimport') return cancelImports(env, reply);
   if (/^\/import(\s|$)/i.test(text) || parseChannelRef(text)) {
@@ -578,10 +574,6 @@ async function cleanupPending(env) {
   await env.DB.prepare('DELETE FROM pending_ingests WHERE expires_at < unixepoch()').run();
 }
 
-function copyFromFields(copyFrom) {
-  return { from_chat_id: copyFrom.chat_id, message_id: copyFrom.message_id };
-}
-
 function describeTrack(track) {
   const parts = [track.title || 'Untitled'];
   if (track.performer) parts.push(`by ${track.performer}`);
@@ -618,12 +610,6 @@ async function indexTrack(env, track, channelMessageId) {
     duplicate_of: duplicateOf,
   });
 
-  if (duplicateOf && env.DELETE_DUPLICATES === '1' && channelMessageId) {
-    await telegram(env, 'deleteMessage', {
-      chat_id: targetChannelId(env),
-      message_id: channelMessageId,
-    });
-  }
 
   // Indexing confirms the copy landed; the reservation can go.
   if (track.file_unique_id) {
@@ -636,120 +622,51 @@ async function indexTrack(env, track, channelMessageId) {
   return duplicateOf;
 }
 
-// Bounded scan of old channel posts by message id. Each post is forwarded to
-// a private dump chat only long enough to read its audio metadata, then the
-// copy is deleted. Non-audio and deleted posts are skipped; oversized songs
-// are recorded hidden. Max 50 ids per call to stay well inside rate limits.
-async function backfill(request, env) {
-  const target = targetChannelId(env);
-  if (!target) return json({ error: 'TARGET_CHANNEL_ID must be set' }, 400);
-  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
-  if (!dumpChat) return json({ error: 'DUMP_CHAT_ID or OWNER_ID must be set' }, 400);
-  const body = await request.json().catch(() => ({}));
-  const from = Number(body.from_id);
-  const to = Number(body.to_id);
-  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from > 49) {
-    return json({ error: 'give from_id and to_id, at most 50 ids per call' }, 400);
-  }
-  return json(await scanTargetRange(env, from, to));
-}
-
-async function scanTargetRange(env, from, to) {
-  const target = targetChannelId(env);
-  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
-  const result = { added: 0, hidden: 0, duplicates: 0, skipped: 0, failed: 0 };
-  for (let id = from; id <= to; id++) {
-    const forwarded = await telegram(env, 'forwardMessage', {
-      chat_id: dumpChat,
-      from_chat_id: target,
-      message_id: id,
-      disable_notification: true,
-    });
-    if (!forwarded.ok) {
-      result.failed++;
-      continue;
-    }
-    const message = forwarded.result;
-    const track = extractTrack({ ...message, message_id: id }, `${target}:${id}`);
-    if (track) {
-      const duplicateOf = await indexTrack(env, track, id);
-      if (duplicateOf) result.duplicates++;
-      else if (track.hidden) result.hidden++;
-      else result.added++;
-    } else {
-      result.skipped++;
-    }
-    await telegram(env, 'deleteMessage', { chat_id: dumpChat, message_id: message.message_id });
-  }
-  return result;
-}
-
-// Migrate songs from an old channel into the target channel, in message-id
-// order, at most 50 posts per call. Every song goes through the same
-// duplicate pipeline as a manual forward: exact duplicates are skipped,
-// suspected duplicates are held for the owner's approval (the bot sends the
-// Add anyway / Skip buttons), oversized songs are copied but stay hidden,
-// and non-song posts are not copied at all. The bot must be admin in both
-// the old channel (to read its posts) and the target channel (to post).
-async function migrate(request, env) {
-  const target = targetChannelId(env);
-  if (!target) return json({ error: 'TARGET_CHANNEL_ID must be set' }, 400);
-  const body = await request.json().catch(() => ({}));
-  const source = body.source_chat_id;
-  const from = Number(body.from_id);
-  const to = Number(body.to_id);
-  if (!source || String(source) === String(target)) {
-    return json({ error: 'give source_chat_id of the old channel' }, 400);
-  }
-  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from > 49) {
-    return json({ error: 'give from_id and to_id, at most 50 ids per call' }, 400);
-  }
-  return json(await migrateRange(env, source, from, to));
-}
-
-// Copy every song in a source channel post range into the target channel.
-// Shared by the /api/migrate endpoint and whole-channel imports.
+// Index every song in a channel post range, in place.
 async function migrateRange(env, source, from, to) {
   const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
-  // Quiet replies during migration, except suspected-duplicate approvals,
-  // which must reach the owner with their buttons.
   const reply = (text, extra = {}) =>
     text.startsWith('⚠️')
       ? telegram(env, 'sendMessage', { chat_id: env.OWNER_ID, text, ...extra })
       : Promise.resolve();
-
   const result = { added: 0, copied_hidden: 0, awaiting_approval: 0, skipped_exact: 0, skipped_non_audio: 0, failed: 0 };
   const ids = [];
   for (let id = from; id <= to; id++) ids.push(id);
+
+  // Bulk-forward the whole range in one call to read metadata, then
+  // bulk-delete the temporary copies. Deleted posts simply do not return.
+  const forwarded = await telegram(env, 'forwardMessages', {
+    chat_id: dumpChat, from_chat_id: source, message_ids: ids,
+    disable_notification: true,
+  });
+  const messages = forwarded.ok && Array.isArray(forwarded.result) ? forwarded.result : [];
+  result.failed = ids.length - messages.length;
+  if (messages.length) {
+    await telegram(env, 'deleteMessages', {
+      chat_id: dumpChat, message_ids: messages.map((m) => m.message_id),
+    });
+  }
   let cursor = 0;
   async function worker() {
-    while (cursor < ids.length) {
-      const id = ids[cursor++];
-      const inspected = await telegram(env, 'forwardMessage', {
-        chat_id: dumpChat,
-        from_chat_id: source,
-        message_id: id,
-        disable_notification: true,
-      });
-      if (!inspected.ok) { result.failed++; continue; }
-      const track = extractTrack(inspected.result, 'incoming');
-      const sourceKeys = [`${source}:${id}`, ...sourceIdentities(inspected.result)];
-      await telegram(env, 'deleteMessage', {
-        chat_id: dumpChat,
-        message_id: inspected.result.message_id,
-      });
+    while (cursor < messages.length) {
+      const message = messages[cursor++];
+      const originId = message.forward_origin?.message_id;
+      const track = extractTrack(message, 'incoming');
       if (!track) { result.skipped_non_audio++; continue; }
+      const sourceKeys = [
+        ...(originId ? [`${source}:${originId}`] : []),
+        ...sourceIdentities(message),
+      ];
       const outcome = await ingestCandidate(env, {
-        track,
-        sourceKeys,
-        copyFrom: { chat_id: source, message_id: id },
+        track, sourceKeys,
+        copyFrom: { chat_id: source, message_id: originId },
         reply,
       });
       if (outcome.status in result) result[outcome.status]++;
       else result.failed++;
     }
   }
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all([worker(), worker(), worker(), worker()]);
   return result;
 }
 
@@ -830,6 +747,15 @@ async function updateProgressMessage(env, job) {
 // it); every song in that channel is imported into the target channel and
 // the player, in batches, through the same duplicate pipeline. Suspected
 // duplicates wait for approval; nothing is copied twice.
+async function rememberChannel(env, chat) {
+  if (!chat?.id) return;
+  await env.DB.prepare(
+    `INSERT INTO channels (chat_id, title, username, updated_at) VALUES (?, ?, ?, unixepoch())
+     ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title,
+       username = excluded.username, updated_at = unixepoch()`,
+  ).bind(String(chat.id), chat.title || null, chat.username || null).run().catch(() => {});
+}
+
 async function startChannelImport(env, arg, reply) {
   const parts = String(arg).trim().split(/\s+/);
   const explicitLastId =
@@ -863,6 +789,8 @@ async function startChannelImport(env, arg, reply) {
     );
   }
 
+  const chatInfo = await telegram(env, 'getChat', { chat_id: channel.chat_id });
+  if (chatInfo.ok) await rememberChannel(env, chatInfo.result);
   const jobId = randomId();
   await env.DB.prepare(
     `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
@@ -900,7 +828,7 @@ async function processImportBatch(env) {
       }
     }
     const from = job.next_id;
-    const to = job.last_id ? Math.min(job.last_id, from + 19) : from + 19;
+    const to = job.last_id ? Math.min(job.last_id, from + 49) : from + 49;
     const result = await migrateRange(env, job.source_chat_id, from, to);
     const found =
       result.added + result.copied_hidden + result.awaiting_approval +
@@ -908,7 +836,7 @@ async function processImportBatch(env) {
     const emptyBatches = found ? 0 : (job.empty_batches || 0) + 1;
     const done =
       (job.last_id && to >= job.last_id) ||
-      (!job.last_id && from > 1 && emptyBatches >= 5);
+      (!job.last_id && from > 1 && emptyBatches >= 2);
     const nothingWorked = from === 1 && found === 0;
 
     await env.DB.prepare(
@@ -1152,6 +1080,12 @@ async function verifySettingsToken(env, token) {
   if (!exp || !sig || Number(exp) < Date.now() / 1000) return false;
   return safeEqual(sig, await hmacHex(env.ADMIN_SECRET, exp));
 }
+async function listChannels(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT chat_id, title, username FROM channels ORDER BY title',
+  ).all().catch(() => ({ results: [] }));
+  return json({ channels: results });
+}
 async function adminImports(env) {
   const { results } = await env.DB.prepare(
     'SELECT * FROM channel_imports ORDER BY created_at DESC LIMIT 10',
@@ -1170,6 +1104,8 @@ async function adminImports(env) {
       non_song: job.skipped_non_audio, failed: job.failed,
     })),
     library: { visible: statsRow?.visible || 0, hidden: statsRow?.hidden || 0 },
+    channels: (await env.DB.prepare('SELECT chat_id, title, username FROM channels ORDER BY title')
+      .all().catch(() => ({ results: [] }))).results,
   });
 }
 

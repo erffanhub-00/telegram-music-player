@@ -33,6 +33,14 @@ const STYLE = `
     color: inherit; font-size: 16px; min-width: 0;
   }
   #clearSearch { display: none; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  @media (max-width: 560px) {
+    main { padding: 14px 12px 150px; }
+    h1 { font-size: 26px; }
+    .chip { padding: 7px 12px; font-size: 13px; }
+    .track { padding: 10px; gap: 10px; }
+    .cover { width: 44px; height: 44px; }
+  }
   .toolbar { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
   .chip {
     border: 1px solid var(--line); background: var(--surface); color: var(--muted);
@@ -245,6 +253,7 @@ export const PLAYER_HTML = `<!doctype html>
 var audio = document.getElementById('audio');
 var listEl = document.getElementById('list');
 var allTracks = [], viewTracks = [], currentId = null, playOrder = [];
+var channels = []; // [{chat_id,title,username}]
 var shuffle = false, repeatMode = 0; // 0 off, 1 all, 2 one
 var view = 'all'; // all | favorites | playlist:<name>
 var sortMode = 'newest';
@@ -283,6 +292,8 @@ function byId(id) { return allTracks.find(function (t) { return t.id === id; });
 function isFav(id) { return favorites.includes(id); }
 
 async function load() {
+  fetch('/api/channels').then(function (r) { return r.json(); })
+    .then(function (d) { channels = d.channels || []; renderViews(); }).catch(function () {});
   var res = await fetch('/api/tracks');
   if (!res.ok) { listEl.innerHTML = '<p class="empty">Could not load songs.</p>'; return; }
   allTracks = (await res.json()).tracks;
@@ -296,7 +307,10 @@ async function load() {
 
 function currentViewTracks() {
   var base;
-  if (view === 'favorites') base = allTracks.filter(function (t) { return isFav(t.id); });
+  if (view.startsWith('channel:')) {
+    var prefix = view.slice(8) + ':';
+    base = allTracks.filter(function (t) { return String(t.id).startsWith(prefix); });
+  } else if (view === 'favorites') base = allTracks.filter(function (t) { return isFav(t.id); });
   else if (view.startsWith('playlist:')) {
     var ids = playlists[view.slice(9)] || [];
     base = ids.map(byId).filter(Boolean);
@@ -350,6 +364,12 @@ function renderViews() {
     { key: 'all', label: 'All songs' },
     { key: 'favorites', label: '♥ Favorites (' + favorites.length + ')' },
   ];
+  channels.forEach(function (c) {
+    var count = allTracks.filter(function (t) {
+      return String(t.id).startsWith(c.chat_id + ':');
+    }).length;
+    if (count) chips.push({ key: 'channel:' + c.chat_id, label: (c.title || c.username || c.chat_id) + ' (' + count + ')' });
+  });
   Object.keys(playlists).forEach(function (name) {
     chips.push({ key: 'playlist:' + name, label: name + ' (' + playlists[name].length + ')' });
   });
@@ -684,7 +704,28 @@ load();
         (job.awaiting ? ' · ' + job.awaiting + ' waiting approval' : '') +
         (job.duplicates ? ' · ' + job.duplicates + ' duplicates' : '') + '</div></div>';
     });
-    document.getElementById('importsList').innerHTML = html || '<div class="meta">No imports yet.</div>';
+    (data.channels || []).forEach(function (c) {
+      html += '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+        '<b dir="auto">' + esc(c.title || c.username || c.chat_id) + '</b>' +
+        '<button class="pillbtn" data-rescan="' + esc(c.chat_id) + '">Rescan</button>' +
+        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#3a3f4a">Remove</button></div>';
+    });
+    document.getElementById('importsList').innerHTML = html || '<div class="meta">No channels yet.</div>';
+    document.querySelectorAll('[data-rescan]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        fetch('/api/admin/add-channel', { method: 'POST', headers: headers(),
+          body: JSON.stringify({ channel: b.dataset.rescan }) })
+          .then(function (r) { return r.json(); }).then(function (d) { msg(d.message || ''); refresh(); });
+      });
+    });
+    document.querySelectorAll('[data-remove]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (!confirm('Remove this channel and its songs from the player?')) return;
+        fetch('/api/admin/remove-channel', { method: 'POST', headers: headers(),
+          body: JSON.stringify({ channel: b.dataset.remove }) })
+          .then(function (r) { return r.json(); }).then(function (d) { msg(d.message || ''); refresh(); load(); });
+      });
+    });
   }
   function refresh() {
     if (!token) return;
