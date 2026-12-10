@@ -54,20 +54,9 @@ export function channelSourceKey(message) {
   return `${message.chat.id}:${message.message_id}`;
 }
 
-// Source key for audio the owner forwards to the bot by hand (backfill).
-// When the forward origin is a channel post, key it by that post so it
-// dedupes with the automatic channel indexing.
-export function forwardSourceKey(message) {
-  const origin = message.forward_origin;
-  if (origin?.type === 'channel' && origin.chat?.id && origin.message_id) {
-    return `${origin.chat.id}:${origin.message_id}`;
-  }
-  return `forward:${message.chat.id}:${message.message_id}`;
-}
-
 // Parse a Telegram post link the owner sends to the bot, e.g.
 // https://t.me/somechannel/123  or  https://t.me/c/1234567890/123
-// Returns { chat_id, message_id } for copyMessage, or null.
+// Returns { chat_id, message_id }, or null.
 export function parseTelegramPostLink(text) {
   if (!text) return null;
   const match = String(text).match(

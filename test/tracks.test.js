@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {
   extractTrack,
   channelSourceKey,
-  forwardSourceKey,
   parseTelegramPostLink,
   parseChannelRef,
   parseLatestPostId,
@@ -86,12 +85,6 @@ test('non-audio messages are ignored', () => {
 test('source keys dedupe channel posts and forwards of the same post', () => {
   const post = audioMessage();
   assert.equal(channelSourceKey(post), '-100123:42');
-  const forwarded = {
-    message_id: 900,
-    chat: { id: 555 },
-    forward_origin: { type: 'channel', chat: { id: -100123 }, message_id: 42 },
-  };
-  assert.equal(forwardSourceKey(forwarded), '-100123:42');
 });
 
 test('parses public and private Telegram post links', () => {

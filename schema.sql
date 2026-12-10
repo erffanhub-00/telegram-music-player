@@ -35,10 +35,9 @@ CREATE TABLE IF NOT EXISTS ingest_sources (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- In-flight ingests. status 'copying'/'copied' is a reservation that blocks
+-- In-flight ingests. status 'indexing'/'indexed' is a reservation that blocks
 -- double-forwards while indexing catches up; status 'awaiting_approval' is a
--- suspected duplicate waiting for the owner's Add / Skip decision. Nothing
--- in this table has been copied to the channel yet, except 'copied' rows.
+-- suspected duplicate waiting for the owner's Add / Skip decision.
 CREATE TABLE IF NOT EXISTS pending_ingests (
   id TEXT PRIMARY KEY,
   dedupe_key TEXT NOT NULL UNIQUE,
@@ -56,8 +55,8 @@ CREATE TABLE IF NOT EXISTS pending_ingests (
   expires_at INTEGER NOT NULL
 );
 
--- Whole-channel imports: the owner gives the bot a channel and every song
--- in it is imported in batches by the cron trigger, resuming from next_id.
+-- Whole-channel scans: the owner gives the bot a channel and every song
+-- in it is indexed in place in batches by the cron trigger, resuming from next_id.
 CREATE TABLE IF NOT EXISTS channel_imports (
   id TEXT PRIMARY KEY,
   source_chat_id TEXT NOT NULL,
@@ -101,3 +100,10 @@ CREATE TABLE IF NOT EXISTS channels (
   last_full_scan_at INTEGER,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+CREATE INDEX IF NOT EXISTS idx_pending_status
+  ON pending_ingests (status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_imports_source_status
+  ON channel_imports (source_chat_id, status);
+CREATE INDEX IF NOT EXISTS idx_tracks_title_norm
+  ON tracks (title_norm);

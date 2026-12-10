@@ -9,7 +9,7 @@
   },
   "type": "module",
   "version": "1.0.0",
-  "description": "Turn a Telegram channel into a public web music player. Forward a song to your bot, or give it a channel ID to import every song.",
+  "description": "Turn Telegram channels into a web music player. Songs are indexed in place by a bot; Cloudflare Worker + D1, no VPS.",
   "license": "MIT",
   "author": "Erffan Hub",
   "engines": {

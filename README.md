@@ -7,48 +7,74 @@
 > **Live site:** https://telegram-music-player.erffanhub.workers.dev
 
 Make the bot an admin in a channel and its songs appear in the player,
-indexed in place — nothing is copied or forwarded. No MTProto session, no
-VPS, no file-hosting bill: songs stay in Telegram, a Cloudflare Worker
-serves the player, and D1 stores only song metadata.
+indexed in place — nothing is copied or forwarded between channels. No
+MTProto session, no VPS, no file-hosting bill: the songs stay in Telegram,
+a Cloudflare Worker serves the player, and D1 stores only song metadata.
+
+## Features
+
+- **Channels as categories** — every indexed channel is its own category
+  in the player, shown by its real title.
+- **Automatic indexing** — new posts in any channel where the bot is admin
+  appear in the player by themselves.
+- **Smart scanning** — each channel is re-checked on its own schedule
+  (default every 6 hours, configurable per channel). Scans are
+  incremental: they resume from the last scanned post instead of reading
+  the whole channel again. A full scan runs automatically once a day, and
+  songs whose post was deleted from the channel are hidden automatically.
+- **Duplicate protection** — layered checks (below); suspected duplicates
+  are never added until the owner approves them.
+- **Player** — public and mobile-first: instant search, covers,
+  playlists, favorites, queue, shuffle, repeat, seeking, speed, download,
+  view-in-channel, delete song, and lock-screen controls (MediaSession).
+  Anyone with the link can listen; only the owner manages channels.
+- **Cache tab** — songs you play are cached on the device, so replays are
+  instant and use no data. The Cache tab shows how many songs and how much
+  space is cached, broken down per channel, with per-song, per-channel,
+  and full clear controls plus an on/off toggle.
+- **Settings tab** — add/remove channels, per-channel auto-scan interval,
+  scan new songs / full rescan, import history, and duplicate decisions.
+  Channel management opens from the private link the bot sends for
+  `/settings` (valid 24 hours, once per device).
+- **Installable PWA** — add it to the home screen and use it like an app.
+- **Auto-resume** — the player remembers the song and position and resumes
+  where you left off; if the browser blocks autoplay, a resume button and
+  an optional notification with a Play button bring the music back. Handy
+  with a car Bluetooth module.
+- **Simple bot** — a clean menu with three buttons: Add channel, Status,
+  Settings. Forward a song or send a `t.me/...` post link to add a single
+  song; ordinary bot replies delete themselves to keep the chat tidy.
 
 ## How it works
 
-- **Add a channel:** in the bot (`/menu` → Add channel) or in the website
-  Settings tab, give the channel ID (`-1001234567890`), `@username`, or a
-  post link. The bot must be an admin in that channel. It finds the last
-  post itself and indexes every song, showing live progress with a
-  percentage in both the bot and the website.
-- **Categories:** each channel is its own category in the player.
-- **New songs:** posts added to an admin channel appear automatically.
-  Channels are also re-checked on a per-channel schedule (default every
-  6 hours, configurable in Settings) — incremental scans only read new
-  posts, and songs whose post was deleted are hidden automatically.
-- **Single song:** forward a post to the bot or send a `t.me/...` link.
-- **Player:** public and mobile-first, with search, covers, playlists,
-  favorites, queue, shuffle, repeat, seeking, download, view-in-channel,
-  and lock-screen controls. Anyone with the link can listen; only the
-  owner manages channels. Installable as a PWA.
-- **Settings tab:** add/remove channels, per-channel auto-scan interval,
-  scan now / full rescan, import history, and duplicate decisions.
-  Unlock it with the private link the bot sends for `/settings`
-  (valid 24 hours).
+1. Add the bot as an **admin** to your music channel.
+2. Give the bot (or the website Settings tab) the channel ID
+   (`-1001234567890`), `@username`, or a post link from it.
+3. The bot finds the last post itself and indexes every song in place,
+   showing live progress with a percentage in the bot and on the website.
+4. From then on, new songs, periodic re-checks, the daily full scan, and
+   deleted-song detection all happen automatically.
 
 ## Duplicate protection
 
-1. **Same source post** — skipped.
-2. **Same file** (`file_unique_id`), even from a different channel — skipped.
+Duplicates are checked in layers, before anything is indexed:
+
+1. **Same source post** (forward origin or post link) — skipped.
+2. **Same file** (`file_unique_id`, with a unique database index), even
+   from a different channel — skipped.
 3. **Same song already in flight** or awaiting approval — skipped.
-4. **Suspected duplicate** by normalized title/performer (including
-   Persian/Arabic variants), duration, and size — never added
-   automatically; you decide with **Add anyway / Skip** in the bot or in
-   the website Settings.
+4. **Suspected duplicate** by song info — normalized title/performer
+   (including Persian/Arabic letter variants), duration, and size. These
+   are **never added automatically**: you decide with **Add anyway /
+   Skip** in the bot or in the website Settings.
 
 ## Limitations
 
 - Songs over **20 MB** stay hidden in the player: the hosted Telegram
   Bot API cannot download files larger than that.
 - The bot must be an **admin** in every channel it indexes.
-- Playback streams from Telegram; the browser caches songs for 7 days.
+- Playback streams from Telegram through the Worker; played songs are
+  cached on the device (manageable in the Cache tab).
 
 ## Quick start
 
@@ -100,17 +126,20 @@ You need a Telegram bot and a free Cloudflare account.
 
 ```sh
 npm test        # unit tests
-npm run check   # syntax check
+npm run check   # syntax check (including the inline player script)
 ```
 
 Plain JavaScript, no dependencies: `src/worker.js` (bot, API, streaming),
-`src/tracks.js` (extraction and duplicate detection), `src/pages.js` (UI).
+`src/tracks.js` (track extraction and duplicate detection),
+`src/pages.js` (player, Cache, and Settings UI).
 
 ## Security
 
-- Only the owner can add channels or decide suspected duplicates.
+- Only the owner can add channels, delete songs, or decide suspected
+  duplicates.
 - The bot token never reaches the browser; audio is proxied by the Worker.
-- Webhooks are verified with a secret token; settings need a signed link.
+- Webhooks are verified with a secret token; channel management needs the
+  signed private settings link.
 - No MTProto user session, so there is no account session to leak.
 
 ## License

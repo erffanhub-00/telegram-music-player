@@ -33,7 +33,6 @@ const STYLE = `
     color: inherit; font-size: 16px; min-width: 0;
   }
   #clearSearch { display: none; }
-  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   @media (max-width: 560px) {
     main { padding: 14px 12px 150px; }
     h1 { font-size: 26px; }
@@ -67,8 +66,6 @@ const STYLE = `
     display: flex; align-items: center; justify-content: center;
     font-size: 20px; font-weight: 700; color: #fff;
   }
-  .iconbtn { background: var(--surface); border: 1px solid var(--border); color: var(--text);
-    border-radius: 12px; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .pillbtn { background: var(--accent); color: #fff; border: 0; border-radius: 999px;
     white-space: normal; text-align: center; line-height: 1.35; flex: 1 1 auto;
     padding: 8px 16px; font-size: 14px; cursor: pointer; }
@@ -85,7 +82,6 @@ const STYLE = `
   .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
     background: var(--surface2); color: var(--muted); border: 1px solid var(--line); }
   .badge.live { color: #35e0c0; border-color: rgba(0,194,168,.45); }
-  .badge.warn { color: #ffb86b; border-color: rgba(255,184,107,.45); }
   .chanrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 0;
     border-top: 1px solid var(--line); }
   .chanrow:first-of-type { border-top: 0; }
@@ -161,7 +157,7 @@ const STYLE = `
     box-shadow: 0 8px 24px rgba(124,92,255,.40);
   }
   #volume { flex: none; width: 90px; }
-  @media (max-width: 560px) { #volume, .hide-sm { display: none; } h1 { font-size: 25px; } }
+  @media (max-width: 560px) { #volume { display: none; } h1 { font-size: 25px; } }
   .sheet {
     position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 20;
     display: none; align-items: flex-end; justify-content: center;
@@ -210,7 +206,6 @@ const ICONS = `
   <symbol id="i-list" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></symbol>
   <symbol id="i-external" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 5h5v5M19 5l-7 7M19 14v5H5V5h5"/></symbol>
-  <symbol id="i-gear" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm7.4 3a2 2 0 0 1-2.9 2L15 18.6a7 7 0 0 1-2-.8l-.5 1.7a2 2 0 0 1-3.8 0L8.2 17.8a7 7 0 0 1-2 .8l-1.5 1.4a2 2 0 0 1-2.9-2L3.2 16a7 7 0 0 1 0-2.3L1.8 12.3a2 2 0 0 1 0-3.8L3.2 7.2a7 7 0 0 1 0-2.3L1.8 3.5A2 2 0 0 1 4.7 1.5L6.2 3a7 7 0 0 1 2 .8l.5-1.7a2 2 0 0 1 3.8 0l.5 1.7a7 7 0 0 1 2-.8l1.5-1.5a2 2 0 0 1 2.9 2L18.8 4.9a7 7 0 0 1 0 2.3l1.4 1.3a2 2 0 0 1 0 3.8l-1.4 1.4a7 7 0 0 1 0 2.3l1.4 1.4a2 2 0 0 1-.2 2.6Z" transform="scale(.92) translate(1 1)"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M9 7V5h6v2m-8 0 1 13h8l1-13"/></symbol>
 </svg>`;
 
@@ -314,7 +309,12 @@ var store = {
   set: function (k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
 };
 var favorites = store.get('favorites', []);
+if (!Array.isArray(favorites)) favorites = [];
 var playlists = store.get('playlists', {}); // name -> [trackId]
+if (!playlists || typeof playlists !== 'object' || Array.isArray(playlists)) playlists = {};
+Object.keys(playlists).forEach(function (name) {
+  if (!Array.isArray(playlists[name])) delete playlists[name];
+});
 
 function fmt(s) {
   if (!isFinite(s) || s == null) return '0:00';
@@ -344,8 +344,9 @@ function isFav(id) { return favorites.includes(id); }
 async function load() {
   fetch('/api/channels').then(function (r) { return r.json(); })
     .then(function (d) { channels = d.channels || []; renderViews(); }).catch(function () {});
-  var res = await fetch('/api/tracks');
-  if (!res.ok) { listEl.innerHTML = '<p class="empty">Could not load songs.</p>'; return; }
+  var res;
+  try { res = await fetch('/api/tracks'); } catch (e) { res = null; }
+  if (!res || !res.ok) { listEl.innerHTML = '<p class="empty">Could not load songs.</p>'; return; }
   allTracks = (await res.json()).tracks;
   var totalSec = allTracks.reduce(function (a, t) { return a + (t.duration || 0); }, 0);
   document.getElementById('stats').textContent =
@@ -365,11 +366,11 @@ function savePlayback() {
 async function restorePlayback() {
   var saved = store.get('playback', null);
   if (!saved || !byId(saved.id) || currentId) return;
-  await playTrack(saved.id, saved.order && saved.order.length ? saved.order : undefined);
+  await playTrack(saved.id, saved.order && saved.order.length ? saved.order : undefined, saved.playing);
   var seekTo = function () { try { audio.currentTime = saved.time || 0; } catch (e) {} };
   if (audio.readyState >= 1) seekTo();
   else audio.addEventListener('loadedmetadata', seekTo, { once: true });
-  if (!saved.playing) { audio.pause(); return; }
+  if (!saved.playing) return;
   try { await audio.play(); } catch (e) { showResume(); }
 }
 function showResume() {
@@ -576,6 +577,7 @@ function toggleFav(id) {
 }
 
 var hiddenIds = store.get('hiddenIds', []);
+if (!Array.isArray(hiddenIds)) hiddenIds = [];
 function deleteSong(id) {
   if (!confirm('Delete this song from the player?')) return;
   function hideLocally(message) {
@@ -599,8 +601,15 @@ function deleteSong(id) {
     hideLocally('Could not reach the server, so the song was only hidden on this device.');
   });
 }
+var fillingCache = {};
 async function fillSongCache(id, url) {
+  if (fillingCache[id]) return;
+  fillingCache[id] = true;
+  // Wait a few seconds: if the user skips quickly, do not download the
+  // whole song just to cache it.
+  await new Promise(function (r) { setTimeout(r, 8000); });
   try {
+    if (currentId !== id) return;
     var settings = await caches.open('cache-settings');
     var flag = await settings.match('/__enabled');
     if (flag && (await flag.text()) === '0') return;
@@ -608,9 +617,9 @@ async function fillSongCache(id, url) {
     if (!res.ok) return;
     var cache = await caches.open('songs-v1');
     await cache.put(url, res);
-  } catch (e) {}
+  } catch (e) {} finally { delete fillingCache[id]; }
 }
-async function playTrack(id, order) {
+async function playTrack(id, order, autoplay) {
   var t = byId(id);
   if (!t) return;
   currentId = id;
@@ -624,9 +633,11 @@ async function playTrack(id, order) {
     else fillSongCache(id, url);
   } catch (e) {}
   if (currentId !== id) return;
+  if (window.__blobUrl) URL.revokeObjectURL(window.__blobUrl);
+  window.__blobUrl = src.startsWith('blob:') ? src : null;
   audio.src = src;
   audio.playbackRate = speeds[speedIdx];
-  audio.play().catch(function () {});
+  if (autoplay !== false) audio.play().catch(function () {});
   document.getElementById('now').textContent = t.title;
   document.getElementById('nowinfo').textContent =
     (t.performer || 'Unknown artist') + ' · ' + infoLine(t);
@@ -662,6 +673,7 @@ function step(dir) {
     return playTrack(next);
   }
   var i = order.indexOf(currentId);
+  if (i < 0) return playTrack(dir > 0 ? order[0] : order[order.length - 1]);
   playTrack(order[(i + dir + order.length) % order.length]);
 }
 
@@ -673,6 +685,7 @@ sheet.addEventListener('click', function (e) { if (e.target === sheet) closeShee
 
 function openAddSheet(id) {
   var t = byId(id);
+  if (!t) return;
   var names = Object.keys(playlists);
   sheetCard.innerHTML =
     '<h2 dir="auto">' + esc(t.title) + '</h2><div class="sub" dir="auto">' + esc(t.performer || '') + ' · ' + esc(infoLine(t)) + '</div>' +
@@ -720,7 +733,7 @@ function openNewPlaylist(addId) {
   input.focus();
   function create() {
     var name = input.value.trim();
-    if (!name) return;
+    if (!name || ['__proto__', 'constructor', 'prototype'].includes(name)) return;
     if (!playlists[name]) playlists[name] = [];
     if (addId && !playlists[name].includes(addId)) playlists[name].push(addId);
     store.set('playlists', playlists);
@@ -829,8 +842,8 @@ document.addEventListener('keydown', function (e) {
   else if (e.key === 'p') step(-1);
 });
 if ('mediaSession' in navigator) {
-  navigator.mediaSession.setActionHandler('play', function () { audio.play(); });
-  navigator.mediaSession.setActionHandler('pause', function () { audio.pause(); });
+  navigator.mediaSession.setActionHandler('play', function () { userPaused = false; audio.play(); });
+  navigator.mediaSession.setActionHandler('pause', function () { userPaused = true; audio.pause(); });
   navigator.mediaSession.setActionHandler('nexttrack', function () { step(1); });
   navigator.mediaSession.setActionHandler('previoustrack', function () { step(-1); });
   try {
@@ -1076,12 +1089,18 @@ load();
         job.duplicates + ' duplicates</div></div></div>';
     });
     html += '</details>';
+    var wasOpen = !!document.querySelector('#importsList details[open]');
     document.getElementById('importsList').innerHTML = html;
+    if (wasOpen) {
+      var det = document.querySelector('#importsList details');
+      if (det) det.open = true;
+    }
 
     function post(path, body) {
       return fetch(path, { method: 'POST', headers: headers(), body: JSON.stringify(body) })
         .then(function (r) { return r.json(); })
-        .then(function (d) { msg(d.message || ''); refresh(); load(); });
+        .then(function (d) { msg(d.message || d.error || ''); refresh(); load(); })
+        .catch(function () { msg('Request failed.'); });
     }
     document.querySelectorAll('[data-add],[data-skip]').forEach(function (b) {
       b.addEventListener('click', function () {
@@ -1113,6 +1132,8 @@ load();
     });
   }
   function refresh() {
+    var active = document.activeElement;
+    if (active && panel.contains(active) && /SELECT|INPUT/.test(active.tagName)) return;
     if (!token) {
       document.getElementById('importsList').innerHTML =
         '<div class="card"><h3>Channels</h3><div class="meta">Open the bot /settings link once on this device to manage channels.</div></div>';
@@ -1128,9 +1149,11 @@ load();
       renderImports(parts[0]);
     })
       .catch(function () {
+        token = '';
+        localStorage.removeItem('settingsToken');
         document.getElementById('importsList').innerHTML =
           '<div class="card"><h3>Channels</h3><div class="meta">Channel management link expired. Send /settings to the bot for a new one.</div></div>';
-          });
+      });
   }
   function showTab(name) {
     panel.style.display = name === 'settings' ? 'block' : 'none';
@@ -1228,7 +1251,7 @@ self.addEventListener('fetch', (e) => {
       if (hit) return hit;
       const res = await fetch(e.request);
       if (res.ok && (await songCacheEnabled())) {
-        await cache.put(e.request, res.clone());
+        e.waitUntil(cache.put(e.request, res.clone()).catch(() => {}));
       }
       return res;
     })());
@@ -1239,9 +1262,11 @@ self.addEventListener('fetch', (e) => {
       const copy = res.clone();
       caches.open(SHELL).then((c) => c.put(e.request, copy));
       return res;
-    }).catch(() => caches.match(e.request)));
+    }).catch(async () => (await caches.match(e.request)) ||
+      new Response(JSON.stringify({ error: 'offline' }), { status: 503, headers: { 'content-type': 'application/json' } })));
     return;
   }
-  e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
+  e.respondWith(fetch(e.request).catch(async () =>
+    (await caches.match(e.request)) || new Response('Offline', { status: 503 })));
 });
 `;
