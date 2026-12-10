@@ -767,7 +767,7 @@ function importProgressText(job) {
   return head +
     `\n🎵 Added: ${job.added}   🙈 Hidden >20MB: ${job.copied_hidden}` +
     `\n⚠️ Waiting approval: ${job.awaiting_approval}   ♻️ Duplicates: ${job.skipped_exact}` +
-    `\n⏭ Non-song: ${job.skipped_non_audio}   ❌ Failed: ${job.failed}`;
+    `\n⏭ Non-song: ${job.skipped_non_audio}   🕳 Empty/deleted: ${job.failed}`;
 }
 function importKeyboard() {
   return { inline_keyboard: [[
@@ -945,7 +945,7 @@ async function processImportBatch(env) {
         `✅ Import finished for ${job.source_chat_id}\n${progressBar(100)} 100%\n` +
         `🎵 Added: ${totals.added}   🙈 Hidden >20MB: ${totals.copied_hidden}\n` +
         `⚠️ Waiting approval: ${totals.awaiting_approval}   ♻️ Duplicates skipped: ${totals.skipped_exact}\n` +
-        `⏭ Non-song skipped: ${totals.skipped_non_audio}   ❌ Failed: ${totals.failed}`;
+        `⏭ Non-song skipped: ${totals.skipped_non_audio}   🕳 Empty/deleted: ${totals.failed}`;
       if (totals.progress_message_id) {
         await telegram(env, 'editMessageText', {
           chat_id: env.OWNER_ID, message_id: totals.progress_message_id, text: finalText,
