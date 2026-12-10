@@ -747,7 +747,7 @@ async function migrateRange(env, source, from, to) {
       else result.failed++;
     }
   }
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  await Promise.all([worker(), worker()]);
   return result;
 }
 
@@ -772,29 +772,6 @@ function importKeyboard() {
     { text: '🔄 Refresh', callback_data: 'menu:imports' },
     { text: '⛔ Cancel import', callback_data: 'menu:cancelimport' },
   ]] };
-}
-// Estimate the last post id of a private channel by probing (forward+delete),
-// so progress can show a real percentage.
-async function probeLastPostId(env, source) {
-  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
-  const exists = async (id) => {
-    const r = await telegram(env, 'forwardMessage', {
-      chat_id: dumpChat, from_chat_id: source, message_id: id,
-      disable_notification: true,
-    });
-    if (r.ok) {
-      await telegram(env, 'deleteMessage', { chat_id: dumpChat, message_id: r.result.message_id });
-    }
-    return r.ok;
-  };
-  if (!(await exists(1))) return 0;
-  let lo = 1, hi = 250;
-  while (hi <= 200000 && (await exists(hi))) { lo = hi; hi *= 2; }
-  while (hi - lo > 25) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (await exists(mid)) lo = mid; else hi = mid;
-  }
-  return hi;
 }
 async function updateProgressMessage(env, job) {
   const text = importProgressText(job);
@@ -843,9 +820,10 @@ async function startChannelImport(env, arg, reply) {
     const preview = await fetch(`https://t.me/s/${channel.username}`).catch(() => null);
     if (preview?.ok) lastId = parseLatestPostId(await preview.text(), channel.username);
   }
-  // Unknown last post (private channel given by raw id): probe for it so
-  // progress shows a percentage; 0 = could not probe, scan until empty.
-  if (!lastId) lastId = await probeLastPostId(env, channel.chat_id).catch(() => 0);
+  // Unknown last post (private channel given by raw id): last_id 0 means
+  // scan until two empty batches mark the end. Sending the id with the
+  // last post number (e.g. -1001234567890 500) enables a percentage.
+  if (!lastId) lastId = 0;
 
   const existing = await env.DB.prepare(
     "SELECT id, next_id, last_id FROM channel_imports WHERE source_chat_id = ? AND status = 'active'",
@@ -881,23 +859,14 @@ async function startChannelImport(env, arg, reply) {
 // progress message with percentage and counts.
 async function processImportBatch(env) {
   const startedAt = Date.now();
-  while (Date.now() - startedAt < 45000) {
+  while (Date.now() - startedAt < 40000) {
     const job = await env.DB.prepare(
       "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at LIMIT 1",
     ).first();
     if (!job) return;
 
-    if (!job.last_id && job.next_id === 1) {
-      const probed = await probeLastPostId(env, job.source_chat_id).catch(() => 0);
-      if (probed) {
-        await env.DB.prepare('UPDATE channel_imports SET last_id = ? WHERE id = ?')
-          .bind(probed, job.id).run();
-        job.last_id = probed;
-      }
-    }
-
     const from = job.next_id;
-    const to = job.last_id ? Math.min(job.last_id, from + 49) : from + 49;
+    const to = job.last_id ? Math.min(job.last_id, from + 9) : from + 9;
     const result = await migrateRange(env, job.source_chat_id, from, to);
     const found =
       result.added + result.copied_hidden + result.awaiting_approval +
@@ -905,7 +874,7 @@ async function processImportBatch(env) {
     const emptyBatches = found ? 0 : (job.empty_batches || 0) + 1;
     const done =
       (job.last_id && to >= job.last_id) ||
-      (!job.last_id && from > 1 && emptyBatches >= 2);
+      (!job.last_id && from > 1 && emptyBatches >= 10);
     const nothingWorked = from === 1 && found === 0;
 
     await env.DB.prepare(
@@ -1104,12 +1073,21 @@ async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone, fil
 }
 
 async function telegram(env, method, payload) {
-  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return res.json().catch(() => ({ ok: false }));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({ ok: false }));
+    const retryAfter = data?.parameters?.retry_after;
+    if (data?.error_code === 429 && retryAfter && attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, (retryAfter + 1) * 1000));
+      continue;
+    }
+    return data;
+  }
+  return { ok: false };
 }
 
 // ---------- Admin check (backfill scan only; the player is public) ----------
