@@ -1,0 +1,75 @@
+CREATE TABLE IF NOT EXISTS tracks (
+  source_key TEXT PRIMARY KEY,
+  channel_message_id INTEGER,
+  file_id TEXT NOT NULL,
+  file_unique_id TEXT,
+  title TEXT NOT NULL,
+  performer TEXT,
+  title_norm TEXT,
+  performer_norm TEXT,
+  duration INTEGER,
+  file_size INTEGER,
+  mime_type TEXT,
+  file_name TEXT,
+  caption TEXT,
+  thumb_file_id TEXT,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  hidden_reason TEXT,
+  duplicate_of TEXT,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracks_visible
+  ON tracks (hidden, channel_message_id DESC);
+
+-- Exact-duplicate lock: one canonical row per Telegram file. Duplicate
+-- channel posts may still be recorded, but only with duplicate_of set.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_file_unique
+  ON tracks (file_unique_id)
+  WHERE file_unique_id IS NOT NULL AND duplicate_of IS NULL;
+
+-- Every original post a song was ingested from (forward origin / post link),
+-- so the same post can never be added twice.
+CREATE TABLE IF NOT EXISTS ingest_sources (
+  source_key TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- In-flight ingests. status 'copying'/'copied' is a reservation that blocks
+-- double-forwards while indexing catches up; status 'awaiting_approval' is a
+-- suspected duplicate waiting for the owner's Add / Skip decision. Nothing
+-- in this table has been copied to the channel yet, except 'copied' rows.
+CREATE TABLE IF NOT EXISTS pending_ingests (
+  id TEXT PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  from_chat_id TEXT NOT NULL,
+  from_message_id INTEGER NOT NULL,
+  source_keys TEXT NOT NULL DEFAULT '[]',
+  file_unique_id TEXT,
+  title TEXT,
+  performer TEXT,
+  duration INTEGER,
+  file_size INTEGER,
+  suspected_of TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  expires_at INTEGER NOT NULL
+);
+
+-- Whole-channel imports: the owner gives the bot a channel and every song
+-- in it is imported in batches by the cron trigger, resuming from next_id.
+CREATE TABLE IF NOT EXISTS channel_imports (
+  id TEXT PRIMARY KEY,
+  source_chat_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  next_id INTEGER NOT NULL DEFAULT 1,
+  last_id INTEGER NOT NULL,
+  added INTEGER NOT NULL DEFAULT 0,
+  copied_hidden INTEGER NOT NULL DEFAULT 0,
+  awaiting_approval INTEGER NOT NULL DEFAULT 0,
+  skipped_exact INTEGER NOT NULL DEFAULT 0,
+  skipped_non_audio INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);

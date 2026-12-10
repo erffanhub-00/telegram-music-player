@@ -1,0 +1,847 @@
+// Telegram Music Player — a public web player for one Telegram music channel.
+//
+// Least-hassle design: no MTProto session, no VPS. A bot that is admin in the
+// target channel indexes new posts via webhook. The owner can forward any
+// post to the bot (or send it a t.me post link) and the bot copies it into
+// the target channel, where it gets indexed. Songs stay in Telegram; D1 only
+// stores metadata. Tracks over the Bot API's 20 MB download limit are stored
+// hidden and never shown or streamed. The player itself is public; only the
+// backfill scan needs the admin secret, and only the owner can feed the bot.
+//
+// Secrets (wrangler secret put): BOT_TOKEN, WEBHOOK_SECRET, ADMIN_SECRET.
+// Vars: TARGET_CHANNEL_ID, OWNER_ID, DUMP_CHAT_ID.
+import {
+  extractTrack,
+  channelSourceKey,
+  parseTelegramPostLink,
+  parseChannelRef,
+  parseLatestPostId,
+  normalizeText,
+  similarityScore,
+  sourceIdentities,
+  SUSPECTED_THRESHOLD,
+  MAX_STREAM_BYTES,
+} from './tracks.js';
+import { PLAYER_HTML } from './pages.js';
+
+const targetChannelId = (env) => env.TARGET_CHANNEL_ID || env.CHANNEL_ID;
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    try {
+      if (url.pathname === '/webhook' && request.method === 'POST') return handleWebhook(request, env);
+      if (url.pathname === '/') return html(PLAYER_HTML);
+
+      if (url.pathname === '/api/tracks') return listTracks(url, env);
+      if (url.pathname === '/api/stats') return stats(env);
+      if (url.pathname === '/api/backfill' && request.method === 'POST') {
+        if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
+        return backfill(request, env);
+      }
+      if (url.pathname === '/api/migrate' && request.method === 'POST') {
+        if (!(await isAdmin(request, env))) return json({ error: 'unauthorized' }, 401);
+        return migrate(request, env);
+      }
+
+      const streamMatch = url.pathname.match(/^\/stream\/(.+)$/);
+      if (streamMatch) return streamTrack(request, env, decodeURIComponent(streamMatch[1]));
+      const coverMatch = url.pathname.match(/^\/cover\/(.+)$/);
+      if (coverMatch) return streamCover(env, decodeURIComponent(coverMatch[1]));
+
+      return json({ error: 'not found' }, 404);
+    } catch (err) {
+      console.error(err);
+      return json({ error: 'internal error' }, 500);
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(processImportBatch(env));
+  },
+};
+
+// ---------- Telegram ingestion ----------
+
+async function handleWebhook(request, env) {
+  const secret = request.headers.get('x-telegram-bot-api-secret-token');
+  if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) return json({ error: 'forbidden' }, 403);
+
+  const update = await request.json().catch(() => null);
+  if (!update) return json({ ok: true });
+
+  if (update.callback_query) {
+    await handleApprovalCallback(env, update.callback_query);
+    return json({ ok: true });
+  }
+
+  const post = update.channel_post || update.edited_channel_post;
+  if (post) {
+    const target = targetChannelId(env);
+    if (target && String(post.chat.id) !== String(target)) return json({ ok: true });
+    const track = extractTrack(post, channelSourceKey(post));
+    if (track) await indexTrack(env, track, post.message_id);
+    return json({ ok: true });
+  }
+
+  // Only the owner can feed the bot, so nobody else can post into the channel.
+  const message = update.message;
+  if (message && env.OWNER_ID && String(message.from?.id) === String(env.OWNER_ID)) {
+    await handleOwnerMessage(env, message);
+  }
+  return json({ ok: true });
+}
+
+// Owner sends the bot a forwarded post, a song, or a t.me post link from any
+// channel. Every song goes through the same duplicate pipeline before it is
+// copied into the target channel; suspected duplicates are never copied
+// until the owner approves them with the inline buttons.
+async function handleOwnerMessage(env, message) {
+  const target = targetChannelId(env);
+  const reply = (text, extra = {}) =>
+    telegram(env, 'sendMessage', { chat_id: message.chat.id, text, ...extra });
+
+  if (!target) return reply('TARGET_CHANNEL_ID is not set yet.');
+
+  const text = (message.text || '').trim();
+  if (text === '/imports') return reply(await importStatusText(env));
+  if (text === '/cancelimport') return cancelImports(env, reply);
+  if (/^\/import(\s|$)/i.test(text) || parseChannelRef(text)) {
+    return startChannelImport(env, text.replace(/^\/import\s*/i, ''), reply);
+  }
+
+  const link = parseTelegramPostLink(message.text || message.caption || '');
+  if (link) {
+    // Inspect before copying: forward the post to a private dump chat just
+    // long enough to read its song info, then delete the temporary copy.
+    const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+    const inspected = await telegram(env, 'forwardMessage', {
+      chat_id: dumpChat,
+      from_chat_id: link.chat_id,
+      message_id: link.message_id,
+      disable_notification: true,
+    });
+    if (!inspected.ok) {
+      return reply(
+        'Could not read that post. If the source channel is private, add this bot there first.',
+      );
+    }
+    const sourceKeys = [`${link.chat_id}:${link.message_id}`, ...sourceIdentities(inspected.result)];
+    const track = extractTrack(inspected.result, 'incoming');
+    await telegram(env, 'deleteMessage', {
+      chat_id: dumpChat,
+      message_id: inspected.result.message_id,
+    });
+    return ingestCandidate(env, {
+      track,
+      sourceKeys,
+      copyFrom: { chat_id: link.chat_id, message_id: link.message_id },
+      reply,
+    });
+  }
+
+  if (message.text) {
+    return reply(
+      'Forward me a song from any channel, send me a t.me post link, ' +
+        'or send me a channel ID or @name and I will import all its songs.',
+    );
+  }
+
+  return ingestCandidate(env, {
+    track: extractTrack(message, 'incoming'),
+    sourceKeys: sourceIdentities(message),
+    copyFrom: { chat_id: message.chat.id, message_id: message.message_id },
+    reply,
+  });
+}
+
+// The duplicate pipeline. Order matters:
+//   1. exact source post already ingested        -> skip
+//   2. exact same file (file_unique_id)          -> skip
+//   3. same song already in flight / awaiting    -> skip, point at it
+//   4. suspected duplicate by song info          -> ask the owner, do not copy
+//   5. otherwise reserve, copy, record sources
+// This is what catches the same song forwarded from two different channels:
+// the source differs, but the file identity (step 2) or the song info
+// (step 4) still matches.
+async function ingestCandidate(env, { track, sourceKeys, copyFrom, reply }) {
+  const target = targetChannelId(env);
+
+  if (!track) {
+    const copied = await telegram(env, 'copyMessage', { chat_id: target, ...copyFromFields(copyFrom) });
+    await reply(
+      copied.ok
+        ? 'Copied into your channel. Only songs show up in the player.'
+        : 'Could not copy that message into your channel.',
+    );
+    return { status: copied.ok ? 'copied_non_audio' : 'failed' };
+  }
+
+  await cleanupPending(env);
+
+  for (const key of sourceKeys) {
+    const seen = await env.DB.prepare('SELECT source_key FROM ingest_sources WHERE source_key = ?')
+      .bind(key)
+      .first();
+    if (seen) {
+      await reply(`Already added: ${describeTrack(track)} — that exact post is in your channel.`);
+      return { status: 'skipped_exact' };
+    }
+  }
+
+  if (track.file_unique_id) {
+    const existing = await env.DB.prepare(
+      'SELECT title, performer FROM tracks WHERE file_unique_id = ? AND duplicate_of IS NULL',
+    )
+      .bind(track.file_unique_id)
+      .first();
+    if (existing) {
+      await reply(
+        `Already in your library: ${describeTrack(existing)}. ` +
+          'Same file, even though it came from a different channel.',
+      );
+      return { status: 'skipped_exact' };
+    }
+  }
+
+  const dedupeKey = track.file_unique_id || sourceKeys[0] || null;
+  if (dedupeKey) {
+    const pending = await env.DB.prepare(
+      'SELECT status FROM pending_ingests WHERE dedupe_key = ?',
+    )
+      .bind(dedupeKey)
+      .first();
+    if (pending?.status === 'awaiting_approval') {
+      await reply('That song is already waiting for your approval above.');
+      return { status: 'awaiting_approval' };
+    }
+    if (pending) {
+      await reply('That song is already being added.');
+      return { status: 'skipped_exact' };
+    }
+  }
+
+  const suspected = await findSuspectedDuplicate(env, track);
+  if (suspected && dedupeKey) {
+    const id = randomId();
+    await env.DB.prepare(
+      `INSERT INTO pending_ingests
+         (id, dedupe_key, status, from_chat_id, from_message_id, source_keys,
+          file_unique_id, title, performer, duration, file_size, suspected_of, expires_at)
+       VALUES (?, ?, 'awaiting_approval', ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch() + 604800)`,
+    )
+      .bind(
+        id, dedupeKey, String(copyFrom.chat_id), copyFrom.message_id,
+        JSON.stringify(sourceKeys), track.file_unique_id, track.title,
+        track.performer, track.duration, track.file_size, suspected.source_key,
+      )
+      .run();
+    await reply(
+      '⚠️ Possible duplicate — not added yet.\n\n' +
+        `New: ${describeTrack(track)}\n` +
+        `Already in library: ${describeTrack(suspected)}\n\n` +
+        'Add it anyway?',
+      {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: '✅ Add anyway', callback_data: `add:${id}` },
+            { text: '❌ Skip', callback_data: `skip:${id}` },
+          ]],
+        },
+      },
+    );
+    return { status: 'awaiting_approval' };
+  }
+
+  return copyIntoChannel(env, { track, sourceKeys, copyFrom, dedupeKey, reply });
+}
+
+async function copyIntoChannel(env, { track, sourceKeys, copyFrom, dedupeKey, reply }) {
+  const target = targetChannelId(env);
+  let pendingId = null;
+  if (dedupeKey) {
+    pendingId = randomId();
+    const reserved = await env.DB.prepare(
+      `INSERT OR IGNORE INTO pending_ingests
+         (id, dedupe_key, status, from_chat_id, from_message_id, source_keys,
+          file_unique_id, title, performer, duration, file_size, expires_at)
+       VALUES (?, ?, 'copying', ?, ?, ?, ?, ?, ?, ?, ?, unixepoch() + 86400)`,
+    )
+      .bind(
+        pendingId, dedupeKey, String(copyFrom.chat_id), copyFrom.message_id,
+        JSON.stringify(sourceKeys), track.file_unique_id, track.title,
+        track.performer, track.duration, track.file_size,
+      )
+      .run();
+    if (!reserved.meta?.changes) {
+      await reply('That song is already being added.');
+      return { status: 'skipped_exact' };
+    }
+  }
+
+  const copied = await telegram(env, 'copyMessage', {
+    chat_id: target,
+    ...copyFromFields(copyFrom),
+  });
+  if (!copied.ok) {
+    if (pendingId) {
+      await env.DB.prepare('DELETE FROM pending_ingests WHERE id = ?').bind(pendingId).run();
+    }
+    await reply('Could not copy that song into your channel.');
+    return { status: 'failed' };
+  }
+
+  for (const key of sourceKeys) {
+    await env.DB.prepare('INSERT OR IGNORE INTO ingest_sources (source_key) VALUES (?)')
+      .bind(key)
+      .run();
+  }
+  if (pendingId) {
+    await env.DB.prepare("UPDATE pending_ingests SET status = 'copied' WHERE id = ?")
+      .bind(pendingId)
+      .run();
+  }
+
+  if (track.hidden) {
+    await reply('Copied into your channel, but it is over 20 MB so it stays hidden in the player.');
+    return { status: 'copied_hidden' };
+  }
+  await reply(`Added to your channel and the player: ${describeTrack(track)}`);
+  return { status: 'added' };
+}
+
+// Owner tapped Add anyway / Skip on a suspected duplicate.
+async function handleApprovalCallback(env, callback) {
+  const answer = (text) =>
+    telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id, text });
+  if (!env.OWNER_ID || String(callback.from?.id) !== String(env.OWNER_ID)) {
+    return answer('Not allowed.');
+  }
+  const match = String(callback.data || '').match(/^(add|skip):([a-f0-9]+)$/);
+  if (!match) return answer('Unknown action.');
+  const [, action, id] = match;
+
+  const pending = await env.DB.prepare(
+    "SELECT * FROM pending_ingests WHERE id = ? AND status = 'awaiting_approval'",
+  )
+    .bind(id)
+    .first();
+  if (!pending) return answer('This request has expired or was already handled.');
+
+  const chatId = callback.message?.chat?.id;
+  const messageId = callback.message?.message_id;
+  const edit = (text) =>
+    chatId && messageId
+      ? telegram(env, 'editMessageText', { chat_id: chatId, message_id: messageId, text })
+      : Promise.resolve();
+
+  if (action === 'skip') {
+    await env.DB.prepare('DELETE FROM pending_ingests WHERE id = ?').bind(id).run();
+    await edit(`Skipped duplicate: ${describeTrack(pending)}`);
+    return answer('Skipped.');
+  }
+
+  const claimed = await env.DB.prepare(
+    "UPDATE pending_ingests SET status = 'copying', expires_at = unixepoch() + 86400 " +
+      "WHERE id = ? AND status = 'awaiting_approval'",
+  )
+    .bind(id)
+    .run();
+  if (!claimed.meta?.changes) return answer('Already handled.');
+
+  const copied = await telegram(env, 'copyMessage', {
+    chat_id: targetChannelId(env),
+    from_chat_id: pending.from_chat_id,
+    message_id: pending.from_message_id,
+  });
+  if (!copied.ok) {
+    await env.DB.prepare("UPDATE pending_ingests SET status = 'awaiting_approval' WHERE id = ?")
+      .bind(id)
+      .run();
+    return answer('Copy failed. Try again.');
+  }
+
+  for (const key of JSON.parse(pending.source_keys || '[]')) {
+    await env.DB.prepare('INSERT OR IGNORE INTO ingest_sources (source_key) VALUES (?)')
+      .bind(key)
+      .run();
+  }
+  await env.DB.prepare("UPDATE pending_ingests SET status = 'copied' WHERE id = ?").bind(id).run();
+  await edit(`Added anyway: ${describeTrack(pending)}`);
+  return answer('Added.');
+}
+
+async function findSuspectedDuplicate(env, track) {
+  const { results } = await env.DB.prepare(
+    `SELECT source_key, title, performer, duration, file_size
+     FROM tracks WHERE duplicate_of IS NULL`,
+  ).all();
+  let best = null;
+  let bestScore = 0;
+  for (const existing of results) {
+    const score = similarityScore(track, existing);
+    if (score > bestScore) {
+      bestScore = score;
+      best = existing;
+    }
+  }
+  return bestScore >= SUSPECTED_THRESHOLD ? best : null;
+}
+
+async function cleanupPending(env) {
+  await env.DB.prepare('DELETE FROM pending_ingests WHERE expires_at < unixepoch()').run();
+}
+
+function copyFromFields(copyFrom) {
+  return { from_chat_id: copyFrom.chat_id, message_id: copyFrom.message_id };
+}
+
+function describeTrack(track) {
+  const parts = [track.title || 'Untitled'];
+  if (track.performer) parts.push(`by ${track.performer}`);
+  if (track.duration) parts.push(`(${Math.floor(track.duration / 60)}:${String(track.duration % 60).padStart(2, '0')})`);
+  if (track.file_size) parts.push(`[${(track.file_size / 1_000_000).toFixed(1)} MB]`);
+  return parts.join(' ');
+}
+
+function randomId() {
+  return [...crypto.getRandomValues(new Uint8Array(8))]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+// Index a post that is already in the target channel (new post, edit, or
+// backfill scan). Exact-file duplicates posted directly are recorded as
+// hidden duplicates so they never show twice in the player.
+async function indexTrack(env, track, channelMessageId) {
+  let duplicateOf = null;
+  if (track.file_unique_id) {
+    const existing = await env.DB.prepare(
+      `SELECT source_key FROM tracks
+       WHERE file_unique_id = ? AND duplicate_of IS NULL AND source_key != ?`,
+    )
+      .bind(track.file_unique_id, track.source_key)
+      .first();
+    if (existing) duplicateOf = existing.source_key;
+  }
+
+  await upsertTrack(env, {
+    ...track,
+    hidden: duplicateOf ? 1 : track.hidden,
+    hidden_reason: duplicateOf ? 'duplicate' : track.hidden_reason,
+    duplicate_of: duplicateOf,
+  });
+
+  if (duplicateOf && env.DELETE_DUPLICATES === '1' && channelMessageId) {
+    await telegram(env, 'deleteMessage', {
+      chat_id: targetChannelId(env),
+      message_id: channelMessageId,
+    });
+  }
+
+  // Indexing confirms the copy landed; the reservation can go.
+  if (track.file_unique_id) {
+    await env.DB.prepare(
+      "DELETE FROM pending_ingests WHERE dedupe_key = ? AND status = 'copied'",
+    )
+      .bind(track.file_unique_id)
+      .run();
+  }
+  return duplicateOf;
+}
+
+// Bounded scan of old channel posts by message id. Each post is forwarded to
+// a private dump chat only long enough to read its audio metadata, then the
+// copy is deleted. Non-audio and deleted posts are skipped; oversized songs
+// are recorded hidden. Max 50 ids per call to stay well inside rate limits.
+async function backfill(request, env) {
+  const target = targetChannelId(env);
+  if (!target) return json({ error: 'TARGET_CHANNEL_ID must be set' }, 400);
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+  if (!dumpChat) return json({ error: 'DUMP_CHAT_ID or OWNER_ID must be set' }, 400);
+  const body = await request.json().catch(() => ({}));
+  const from = Number(body.from_id);
+  const to = Number(body.to_id);
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from > 49) {
+    return json({ error: 'give from_id and to_id, at most 50 ids per call' }, 400);
+  }
+
+  const result = { added: 0, hidden: 0, duplicates: 0, skipped: 0, failed: 0 };
+  for (let id = from; id <= to; id++) {
+    const forwarded = await telegram(env, 'forwardMessage', {
+      chat_id: dumpChat,
+      from_chat_id: target,
+      message_id: id,
+      disable_notification: true,
+    });
+    if (!forwarded.ok) {
+      result.failed++;
+      continue;
+    }
+    const message = forwarded.result;
+    const track = extractTrack({ ...message, message_id: id }, `${target}:${id}`);
+    if (track) {
+      const duplicateOf = await indexTrack(env, track, id);
+      if (duplicateOf) result.duplicates++;
+      else if (track.hidden) result.hidden++;
+      else result.added++;
+    } else {
+      result.skipped++;
+    }
+    await telegram(env, 'deleteMessage', { chat_id: dumpChat, message_id: message.message_id });
+  }
+  return json(result);
+}
+
+// Migrate songs from an old channel into the target channel, in message-id
+// order, at most 50 posts per call. Every song goes through the same
+// duplicate pipeline as a manual forward: exact duplicates are skipped,
+// suspected duplicates are held for the owner's approval (the bot sends the
+// Add anyway / Skip buttons), oversized songs are copied but stay hidden,
+// and non-song posts are not copied at all. The bot must be admin in both
+// the old channel (to read its posts) and the target channel (to post).
+async function migrate(request, env) {
+  const target = targetChannelId(env);
+  if (!target) return json({ error: 'TARGET_CHANNEL_ID must be set' }, 400);
+  const body = await request.json().catch(() => ({}));
+  const source = body.source_chat_id;
+  const from = Number(body.from_id);
+  const to = Number(body.to_id);
+  if (!source || String(source) === String(target)) {
+    return json({ error: 'give source_chat_id of the old channel' }, 400);
+  }
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from > 49) {
+    return json({ error: 'give from_id and to_id, at most 50 ids per call' }, 400);
+  }
+  return json(await migrateRange(env, source, from, to));
+}
+
+// Copy every song in a source channel post range into the target channel.
+// Shared by the /api/migrate endpoint and whole-channel imports.
+async function migrateRange(env, source, from, to) {
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+  // Quiet replies during migration, except suspected-duplicate approvals,
+  // which must reach the owner with their buttons.
+  const reply = (text, extra = {}) =>
+    text.startsWith('⚠️')
+      ? telegram(env, 'sendMessage', { chat_id: env.OWNER_ID, text, ...extra })
+      : Promise.resolve();
+
+  const result = { added: 0, copied_hidden: 0, awaiting_approval: 0, skipped_exact: 0, skipped_non_audio: 0, failed: 0 };
+  for (let id = from; id <= to; id++) {
+    const inspected = await telegram(env, 'forwardMessage', {
+      chat_id: dumpChat,
+      from_chat_id: source,
+      message_id: id,
+      disable_notification: true,
+    });
+    if (!inspected.ok) {
+      result.failed++;
+      continue;
+    }
+    const track = extractTrack(inspected.result, 'incoming');
+    const sourceKeys = [`${source}:${id}`, ...sourceIdentities(inspected.result)];
+    await telegram(env, 'deleteMessage', {
+      chat_id: dumpChat,
+      message_id: inspected.result.message_id,
+    });
+    if (!track) {
+      result.skipped_non_audio++;
+      continue;
+    }
+    const outcome = await ingestCandidate(env, {
+      track,
+      sourceKeys,
+      copyFrom: { chat_id: source, message_id: id },
+      reply,
+    });
+    if (outcome.status in result) result[outcome.status]++;
+    else result.failed++;
+  }
+  return result;
+}
+
+// ---------- Whole-channel import ----------
+
+// Owner gives the bot any channel (@name, t.me/name, or a post link from
+// it); every song in that channel is imported into the target channel and
+// the player, in batches, through the same duplicate pipeline. Suspected
+// duplicates wait for approval; nothing is copied twice.
+async function startChannelImport(env, arg, reply) {
+  const target = targetChannelId(env);
+  const parts = String(arg).trim().split(/\s+/);
+  const explicitLastId =
+    parts.length > 1 && /^\d+$/.test(parts[1]) ? Number(parts[1]) : null;
+  const postLink = parseTelegramPostLink(parts[0]);
+  const channel = postLink
+    ? { chat_id: postLink.chat_id, username: postLink.chat_id.startsWith('@') ? postLink.chat_id.slice(1) : null }
+    : parseChannelRef(parts[0]);
+  if (!channel) {
+    return reply('Send me a channel ID (-100...), @name, t.me/name, or a post link from it.');
+  }
+  if (String(channel.chat_id) === String(target)) {
+    return reply('That is already your music channel.');
+  }
+
+  let lastId = explicitLastId || postLink?.message_id || null;
+  if (!lastId && channel.username) {
+    const preview = await fetch(`https://t.me/s/${channel.username}`).catch(() => null);
+    if (preview?.ok) lastId = parseLatestPostId(await preview.text(), channel.username);
+  }
+  if (!lastId) {
+    return reply(
+      'I could not find the last post of that channel. ' +
+        'Send the channel ID with the last post number, like -1001234567890 500, ' +
+        'or send me a link to its latest post.',
+    );
+  }
+
+  const existing = await env.DB.prepare(
+    "SELECT id, next_id, last_id FROM channel_imports WHERE source_chat_id = ? AND status = 'active'",
+  )
+    .bind(String(channel.chat_id))
+    .first();
+  if (existing) {
+    return reply(
+      `Already importing ${channel.chat_id}: at post ${existing.next_id} of ${existing.last_id}.`,
+    );
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
+     VALUES (?, ?, 'active', 1, ?)`,
+  )
+    .bind(randomId(), String(channel.chat_id), lastId)
+    .run();
+  return reply(
+    `Import started for ${channel.chat_id}: scanning ${lastId} posts in batches. ` +
+      'Songs will appear in your channel and the player; suspected duplicates will ask for your approval. ' +
+      'If nothing arrives, add this bot as admin in that channel.',
+  );
+}
+
+// One batch per cron minute, oldest import first, resuming from next_id.
+async function processImportBatch(env) {
+  const job = await env.DB.prepare(
+    "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at LIMIT 1",
+  ).first();
+  if (!job) return;
+
+  const from = job.next_id;
+  const to = Math.min(job.last_id, from + 49);
+  const result = await migrateRange(env, job.source_chat_id, from, to);
+  const done = to >= job.last_id;
+  const nothingWorked =
+    from === 1 &&
+    result.added + result.copied_hidden + result.awaiting_approval +
+      result.skipped_exact + result.skipped_non_audio === 0;
+
+  await env.DB.prepare(
+    `UPDATE channel_imports SET
+       status = ?, next_id = ?,
+       added = added + ?, copied_hidden = copied_hidden + ?,
+       awaiting_approval = awaiting_approval + ?, skipped_exact = skipped_exact + ?,
+       skipped_non_audio = skipped_non_audio + ?, failed = failed + ?,
+       updated_at = unixepoch()
+     WHERE id = ?`,
+  )
+    .bind(
+      nothingWorked ? 'failed' : done ? 'done' : 'active',
+      to + 1,
+      result.added, result.copied_hidden, result.awaiting_approval,
+      result.skipped_exact, result.skipped_non_audio, result.failed,
+      job.id,
+    )
+    .run();
+
+  if (nothingWorked) {
+    await telegram(env, 'sendMessage', {
+      chat_id: env.OWNER_ID,
+      text:
+        `Import of ${job.source_chat_id} stopped: I cannot read that channel. ` +
+        'Add this bot as admin there, then send the channel again.',
+    });
+  } else if (done) {
+    const totals = await env.DB.prepare('SELECT * FROM channel_imports WHERE id = ?')
+      .bind(job.id)
+      .first();
+    await telegram(env, 'sendMessage', {
+      chat_id: env.OWNER_ID,
+      text:
+        `Import finished for ${job.source_chat_id}: ${totals.added} songs added, ` +
+        `${totals.copied_hidden} hidden over 20 MB, ${totals.awaiting_approval} waiting for approval, ` +
+        `${totals.skipped_exact} exact duplicates skipped, ${totals.skipped_non_audio} non-song posts skipped.`,
+    });
+  }
+}
+
+async function importStatusText(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at",
+  ).all();
+  if (!results.length) return 'No channel import is running.';
+  return results
+    .map((job) => `${job.source_chat_id}: post ${job.next_id} of ${job.last_id}, ${job.added} songs added so far.`)
+    .join('\n');
+}
+
+async function cancelImports(env, reply) {
+  const cancelled = await env.DB.prepare(
+    "UPDATE channel_imports SET status = 'cancelled', updated_at = unixepoch() WHERE status = 'active'",
+  ).run();
+  return reply(
+    cancelled.meta?.changes ? 'Channel import cancelled.' : 'No channel import is running.',
+  );
+}
+
+async function upsertTrack(env, t) {
+  await env.DB.prepare(
+    `INSERT INTO tracks (source_key, channel_message_id, file_id, file_unique_id, title,
+       performer, title_norm, performer_norm, duration, file_size, mime_type, file_name,
+       caption, thumb_file_id, hidden, hidden_reason, duplicate_of, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+     ON CONFLICT(source_key) DO UPDATE SET
+       file_id = excluded.file_id, file_unique_id = excluded.file_unique_id,
+       title = excluded.title, performer = excluded.performer,
+       title_norm = excluded.title_norm, performer_norm = excluded.performer_norm,
+       duration = excluded.duration, file_size = excluded.file_size,
+       mime_type = excluded.mime_type, file_name = excluded.file_name,
+       caption = excluded.caption, thumb_file_id = excluded.thumb_file_id,
+       hidden = excluded.hidden, hidden_reason = excluded.hidden_reason,
+       duplicate_of = excluded.duplicate_of, updated_at = unixepoch()`,
+  )
+    .bind(
+      t.source_key, t.channel_message_id, t.file_id, t.file_unique_id, t.title,
+      t.performer, normalizeText(t.title), normalizeText(t.performer), t.duration,
+      t.file_size, t.mime_type, t.file_name, t.caption, t.thumb_file_id,
+      t.hidden, t.hidden_reason, t.duplicate_of || null,
+    )
+    .run();
+}
+
+async function listTracks(url, env) {
+  const q = (url.searchParams.get('q') || '').trim();
+  const like = `%${q}%`;
+  const { results } = await env.DB.prepare(
+    `SELECT source_key AS id, title, performer, duration, file_size, mime_type,
+            (thumb_file_id IS NOT NULL) AS has_cover
+     FROM tracks
+     WHERE hidden = 0 AND (? = '' OR title LIKE ? OR performer LIKE ? OR caption LIKE ?)
+     ORDER BY channel_message_id DESC, updated_at DESC`,
+  )
+    .bind(q, like, like, like)
+    .all();
+  return json({ tracks: results });
+}
+
+async function stats(env) {
+  const row = await env.DB.prepare(
+    `SELECT
+       SUM(hidden = 0) AS visible,
+       SUM(hidden = 1 AND hidden_reason = 'too_large') AS hidden_too_large,
+       SUM(hidden = 1 AND hidden_reason != 'too_large') AS hidden_other
+     FROM tracks`,
+  ).first();
+  return json(row || { visible: 0, hidden_too_large: 0, hidden_other: 0 });
+}
+
+async function streamTrack(request, env, id) {
+  const track = await env.DB.prepare(
+    'SELECT file_id, file_size, mime_type FROM tracks WHERE source_key = ? AND hidden = 0',
+  )
+    .bind(id)
+    .first();
+  if (!track || track.file_size > MAX_STREAM_BYTES) return json({ error: 'not found' }, 404);
+  return proxyTelegramFile(request, env, track.file_id, track.mime_type, id, async () => {
+    // File vanished from Telegram (post deleted): hide it so it stops showing.
+    await env.DB.prepare(
+      "UPDATE tracks SET hidden = 1, hidden_reason = 'unavailable' WHERE source_key = ?",
+    )
+      .bind(id)
+      .run();
+  });
+}
+
+async function streamCover(env, id) {
+  const track = await env.DB.prepare(
+    'SELECT thumb_file_id FROM tracks WHERE source_key = ? AND hidden = 0',
+  )
+    .bind(id)
+    .first();
+  if (!track?.thumb_file_id) return json({ error: 'not found' }, 404);
+  return proxyTelegramFile(new Request('https://internal/'), env, track.thumb_file_id, 'image/jpeg', id);
+}
+
+async function proxyTelegramFile(request, env, fileId, mimeType, id, onGone) {
+  const file = await telegram(env, 'getFile', { file_id: fileId });
+  if (!file.ok || !file.result?.file_path) {
+    if (onGone) await onGone();
+    return json({ error: 'file unavailable' }, 404);
+  }
+  const headers = {};
+  const range = request.headers.get('range');
+  if (range) headers.range = range;
+  const upstream = await fetch(
+    `https://api.telegram.org/file/bot${env.BOT_TOKEN}/${file.result.file_path}`,
+    { headers },
+  );
+  if (!upstream.ok && upstream.status !== 206) return json({ error: 'file unavailable' }, 502);
+
+  const out = new Headers({
+    'content-type': mimeType || 'application/octet-stream',
+    'accept-ranges': 'bytes',
+    'cache-control': 'private, max-age=3600',
+  });
+  for (const name of ['content-length', 'content-range']) {
+    const value = upstream.headers.get(name);
+    if (value) out.set(name, value);
+  }
+  return new Response(upstream.body, { status: upstream.status, headers: out });
+}
+
+async function telegram(env, method, payload) {
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return res.json().catch(() => ({ ok: false }));
+}
+
+// ---------- Admin check (backfill scan only; the player is public) ----------
+
+async function isAdmin(request, env) {
+  const given = request.headers.get('x-admin-secret') || '';
+  return Boolean(env.ADMIN_SECRET) && (await safeEqual(given, env.ADMIN_SECRET));
+}
+
+async function safeEqual(a, b) {
+  const digest = async (value) =>
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  const [da, db] = await Promise.all([digest(a), digest(b)]);
+  let diff = 0;
+  for (let i = 0; i < da.length; i++) diff |= da[i] ^ db[i];
+  return diff === 0;
+}
+
+// ---------- Helpers ----------
+
+function html(body, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'content-security-policy':
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'; connect-src 'self'",
+    },
+  });
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'x-content-type-options': 'nosniff' },
+  });
+}
