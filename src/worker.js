@@ -769,15 +769,25 @@ async function upsertTrack(env, t) {
 
 async function listTracks(url, env) {
   const q = (url.searchParams.get('q') || '').trim();
-  const like = `%${q}%`;
+  // Token search over normalized title/performer (Persian/Arabic variants
+  // flattened) plus caption and file name. Every token must match.
+  const tokens = q.split(/\s+/).map(normalizeText).filter(Boolean).slice(0, 8);
+  const conditions = tokens.map(
+    () => "(title_norm LIKE ? OR performer_norm LIKE ? OR caption LIKE ? OR file_name LIKE ?)",
+  );
+  const binds = tokens.flatMap((t) => {
+    const like = `%${t}%`;
+    return [like, like, like, like];
+  });
   const { results } = await env.DB.prepare(
     `SELECT source_key AS id, title, performer, duration, file_size, mime_type,
+            file_name, caption, updated_at,
             (thumb_file_id IS NOT NULL) AS has_cover
      FROM tracks
-     WHERE hidden = 0 AND (? = '' OR title LIKE ? OR performer LIKE ? OR caption LIKE ?)
+     WHERE hidden = 0 ${conditions.length ? 'AND ' + conditions.join(' AND ') : ''}
      ORDER BY channel_message_id DESC, updated_at DESC`,
   )
-    .bind(q, like, like, like)
+    .bind(...binds)
     .all();
   return json({ tracks: results });
 }
