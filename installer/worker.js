@@ -10,7 +10,11 @@
 
 const REPO = 'erffanhub-00/telegram-music-player';
 const WORKER_NAME = 'telegram-music-player';
-const DB_NAME = 'telegram-music-player';
+// Each user's player database, created on that user's own account.
+const PLAYER_DB_NAME = 'telegram-music-player';
+// This installer's own database (env.DB binding) must be a different D1
+// named 'telegram-music-player-installer' on the operator's account; it
+// holds only installer_users rows, never player/track data.
 const COMPAT_DATE = '2026-12-01';
 
 export default {
@@ -26,7 +30,10 @@ export default {
 
   // Daily: redeploy users who opted in when GitHub main has a new commit.
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(autoUpdateAll(env));
+    ctx.waitUntil((async () => {
+      await ensureInstallerSchema(env);
+      await autoUpdateAll(env);
+    })());
   },
 };
 
@@ -113,6 +120,64 @@ async function saveUser(env, userId, chatId, fields) {
   ).bind(String(userId), String(chatId), ...cols.map((c) => fields[c])).run();
 }
 
+// Idempotent migration for the installer's own database only: create the
+// table on a fresh D1 and add any columns missing from older installs.
+let schemaReady = null;
+export function ensureInstallerSchema(env) {
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS installer_users (
+           user_id TEXT PRIMARY KEY,
+           chat_id TEXT,
+           username TEXT,
+           first_name TEXT,
+           step TEXT NOT NULL DEFAULT 'idle',
+           bot_token_enc TEXT,
+           bot_username TEXT,
+           cf_account_id TEXT,
+           cf_token_enc TEXT,
+           auto_update INTEGER NOT NULL DEFAULT 0,
+           worker_name TEXT,
+           player_url TEXT,
+           deployed_sha TEXT,
+           installed_at INTEGER,
+           last_update_at INTEGER,
+           updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+         )`,
+      ).run();
+      const { results } = await env.DB.prepare(
+        'PRAGMA table_info(installer_users)',
+      ).all();
+      const have = new Set((results || []).map((r) => r.name));
+      const columns = {
+        username: 'TEXT',
+        first_name: 'TEXT',
+        installed_at: 'INTEGER',
+        last_update_at: 'INTEGER',
+      };
+      for (const [name, type] of Object.entries(columns)) {
+        if (!have.has(name)) {
+          await env.DB.prepare(
+            `ALTER TABLE installer_users ADD COLUMN ${name} ${type}`,
+          ).run();
+        }
+      }
+    })().catch((err) => {
+      schemaReady = null; // retry on the next request
+      throw err;
+    });
+  }
+  return schemaReady;
+}
+
+const profileFields = (from) => (from ? {
+  username: from.username || null,
+  first_name: from.first_name || null,
+} : {});
+
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
 // ---------------------------------------------------------------- webhook
 
 async function handleWebhook(request, env) {
@@ -122,6 +187,7 @@ async function handleWebhook(request, env) {
   }
   const update = await request.json().catch(() => ({}));
   try {
+    await ensureInstallerSchema(env);
     if (update.callback_query) await handleCallback(env, update.callback_query);
     else if (update.message) await handleMessage(env, update.message);
   } catch {
@@ -149,7 +215,7 @@ async function handleMessage(env, message) {
   const user = await getUser(env, userId);
 
   if (command === '/start') {
-    await saveUser(env, userId, chatId, { step: 'await_bot_token' });
+    await saveUser(env, userId, chatId, { step: 'await_bot_token', ...profileFields(message.from) });
     return send(env, chatId, START_TEXT);
   }
   if (command === '/cancel') {
@@ -174,12 +240,12 @@ async function handleMessage(env, message) {
     if (!user?.player_url) return send(env, chatId, 'Nothing installed yet. Send /start.');
     if (user.cf_token_enc && user.cf_account_id) {
       await send(env, chatId, 'Updating your player to the latest version…');
-      const ok = await redeployUser(env, user).catch(() => false);
+      const ok = await redeployUser(env, user, profileFields(message.from)).catch(() => false);
       return send(env, chatId, ok
         ? `Updated ✅\n${user.player_url}`
         : 'Update failed. Check that your Cloudflare token is still valid, or send /start to reinstall.');
     }
-    await saveUser(env, userId, chatId, { step: 'await_update_token' });
+    await saveUser(env, userId, chatId, { step: 'await_update_token', ...profileFields(message.from) });
     return send(env, chatId,
       'Send me a Cloudflare API token (Workers Scripts Edit + D1 Edit) and I will update your player. ' +
       'It is used once and not stored.');
@@ -220,8 +286,11 @@ async function handleMessage(env, message) {
     if (step === 'await_update_token') {
       await saveUser(env, userId, chatId, { step: 'idle' });
       await send(env, chatId, 'Updating your player…');
-      const ok = await redeployUser(env, { ...user, cf_token_enc: await encryptText(env, text) })
-        .catch(() => false);
+      const ok = await redeployUser(
+        env,
+        { ...user, cf_token_enc: await encryptText(env, text) },
+        profileFields(message.from),
+      ).catch(() => false);
       return send(env, chatId, ok ? `Updated ✅\n${user.player_url}` : 'Update failed. Check the token permissions and try /update again.');
     }
     await saveUser(env, userId, chatId, {
@@ -261,11 +330,14 @@ async function handleCallback(env, callback) {
     });
     await saveUser(env, userId, chatId, {
       step: 'idle',
+      ...profileFields(callback.from),
       bot_token_enc: null,
       cf_token_enc: autoUpdate ? user.cf_token_enc : null,
       worker_name: WORKER_NAME,
       player_url: result.playerUrl,
       deployed_sha: result.sha,
+      installed_at: user.installed_at || nowSeconds(),
+      last_update_at: nowSeconds(),
     });
     await send(env, chatId,
       `Done ✅ Your player is live:\n${result.playerUrl}\n\n` +
@@ -332,10 +404,10 @@ async function latestSha() {
 
 async function findOrCreateD1(cfToken, accountId) {
   const list = await cf(cfToken, 'GET',
-    `/accounts/${accountId}/d1/database?name=${DB_NAME}&per_page=100`);
-  const existing = (list || []).find((d) => d.name === DB_NAME);
+    `/accounts/${accountId}/d1/database?name=${PLAYER_DB_NAME}&per_page=100`);
+  const existing = (list || []).find((d) => d.name === PLAYER_DB_NAME);
   if (existing) return existing.uuid;
-  const created = await cf(cfToken, 'POST', `/accounts/${accountId}/d1/database`, { name: DB_NAME });
+  const created = await cf(cfToken, 'POST', `/accounts/${accountId}/d1/database`, { name: PLAYER_DB_NAME });
   return created.uuid;
 }
 
@@ -401,7 +473,7 @@ async function deployFresh({ cfToken, accountId, ownerId, botToken }) {
   return { playerUrl, sha };
 }
 
-async function redeployUser(env, user) {
+async function redeployUser(env, user, profile = {}) {
   const cfToken = await decryptText(env, user.cf_token_enc);
   const sha = await latestSha();
   const { files, schema } = await fetchSource(sha);
@@ -409,7 +481,12 @@ async function redeployUser(env, user) {
   await applySchema(cfToken, user.cf_account_id, dbId, schema);
   await uploadWorker(cfToken, user.cf_account_id, files, null);
   await ensureCronAndSubdomain(cfToken, user.cf_account_id);
-  await saveUser(env, user.user_id, user.chat_id, { deployed_sha: sha });
+  await saveUser(env, user.user_id, user.chat_id, {
+    deployed_sha: sha,
+    ...profile,
+    installed_at: user.installed_at || nowSeconds(),
+    last_update_at: nowSeconds(),
+  });
   return true;
 }
 
@@ -426,7 +503,7 @@ async function autoUpdateAll(env) {
        AND (deployed_sha IS NULL OR deployed_sha != ?)`,
   ).bind(sha).all();
   for (const user of results) {
-    const ok = await redeployUser(env, user).catch(() => false);
+    const ok = await redeployUser(env, user, profileFields(message.from)).catch(() => false);
     if (ok && user.chat_id) {
       await send(env, user.chat_id,
         `Your music player was updated to the latest version ✅\n${user.player_url || ''}`);

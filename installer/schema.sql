@@ -1,9 +1,16 @@
--- Installer bot state. Tokens are stored only AES-GCM encrypted
--- (INSTALLER_KEY secret): the user's bot token only during setup,
--- the Cloudflare token only with auto-update opt-in.
+-- Installer bot state, in its OWN D1 database named
+-- "telegram-music-player-installer" on the installer operator's account.
+-- Never bind this to a player database: each user's player has a separate
+-- D1 named "telegram-music-player" on that user's own Cloudflare account,
+-- and no player/track data belongs here -- only clean installer user info.
+-- Tokens are stored only AES-GCM encrypted (INSTALLER_KEY secret): the
+-- user's bot token only during setup, the Cloudflare token only with
+-- auto-update opt-in.
 CREATE TABLE IF NOT EXISTS installer_users (
   user_id TEXT PRIMARY KEY,
   chat_id TEXT,
+  username TEXT,
+  first_name TEXT,
   step TEXT NOT NULL DEFAULT 'idle',
   bot_token_enc TEXT,
   bot_username TEXT,
@@ -13,5 +20,11 @@ CREATE TABLE IF NOT EXISTS installer_users (
   worker_name TEXT,
   player_url TEXT,
   deployed_sha TEXT,
+  installed_at INTEGER,
+  last_update_at INTEGER,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Existing installer databases: the worker adds any missing columns above
+-- idempotently at startup (PRAGMA table_info + ALTER TABLE ... ADD COLUMN),
+-- so re-running this file or upgrading never mixes or duplicates data.

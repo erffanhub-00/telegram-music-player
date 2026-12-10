@@ -6,6 +6,8 @@ compatibility_date = "2026-12-01"
 [triggers]
 crons = ["17 3 * * *"]
 
+# The installer's OWN database -- separate from every player's
+# "telegram-music-player" D1. Never point this at a player database.
 [[d1_databases]]
 binding = "DB"
 database_name = "telegram-music-player-installer"

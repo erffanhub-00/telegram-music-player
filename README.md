@@ -108,6 +108,12 @@ and your bot token is never stored after setup.
 The installer itself lives in [`installer/`](installer/) — deploy it
 once (its own bot from BotFather, a D1 database, and the `BOT_TOKEN`,
 `WEBHOOK_SECRET`, and `INSTALLER_KEY` secrets) and anyone can use it.
+Databases never mix: the installer keeps only clean user info
+(`installer_users`: Telegram ID, username, first name, player URL,
+install/update times) in its own D1 named
+`telegram-music-player-installer` on the operator's account, while each
+user's songs live in a separate `telegram-music-player` D1 on that
+user's own Cloudflare account.
 
 ### Manual setup
 
