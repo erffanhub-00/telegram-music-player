@@ -902,7 +902,11 @@ async function processImportBatch(env) {
            last_checked_at = unixepoch(),
            last_full_scan_at = CASE WHEN ? THEN unixepoch() ELSE last_full_scan_at END
          WHERE chat_id = ?`,
-      ).bind(totals.last_id || 0, job.next_id <= 1 ? 1 : 0, job.source_chat_id)
+      ).bind(totals.last_id || 0,
+        (totals.added + totals.copied_hidden + totals.awaiting_approval +
+         totals.skipped_exact + totals.skipped_non_audio + totals.failed) >=
+          (totals.last_id || 0) * 0.9 ? 1 : 0,
+        job.source_chat_id)
         .run().catch(() => {});
       const finalText =
         `✅ Import finished for ${job.source_chat_id}\n${progressBar(100)} 100%\n` +
