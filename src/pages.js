@@ -404,8 +404,7 @@ window.addEventListener('pageshow', function () {
 
 function currentViewTracks() {
   var base;
-  if (view === 'offline') base = allTracks.filter(function (t) { return isOffline(t.id); });
-  else if (view.startsWith('channel:')) {
+  if (view.startsWith('channel:')) {
     var prefix = view.slice(8) + ':';
     base = allTracks.filter(function (t) { return String(t.id).startsWith(prefix); });
   } else if (view === 'favorites') base = allTracks.filter(function (t) { return isFav(t.id); });
@@ -462,7 +461,6 @@ function renderViews() {
   var chips = [
     { key: 'all', label: 'All songs' },
     { key: 'favorites', label: '♥ Favorites (' + favorites.length + ')' },
-    { key: 'offline', label: '⬇ Offline (' + offlineIds.length + ')' },
   ];
   channels.forEach(function (c) {
     var count = allTracks.filter(function (t) {
@@ -521,9 +519,6 @@ function render() {
         '</span>' +
         '<button class="iconbtn fav' + (isFav(t.id) ? ' on' : '') + '" data-fav="' + esc(t.id) + '" title="Favorite">' +
           '<svg width="19" height="19"><use href="#i-heart' + (isFav(t.id) ? '-fill' : '') + '"/></svg></button>' +
-        '<button class="iconbtn' + (isOffline(t.id) ? ' on' : '') + '" data-offline="' + esc(t.id) +
-          '" title="' + (isOffline(t.id) ? 'Saved offline — tap to remove' : 'Save offline') + '">' +
-          '<svg width="19" height="19"><use href="#i-download"/></svg></button>' +
         '<button class="iconbtn" data-delete="' + esc(t.id) + '" title="Delete song">' +
           '<svg width="19" height="19"><use href="#i-trash"/></svg></button>' +
         '<button class="iconbtn" data-add="' + esc(t.id) + '" title="More options">' +
@@ -541,16 +536,6 @@ function render() {
     });
     listEl.querySelectorAll('[data-add]').forEach(function (b) {
       b.addEventListener('click', function () { openAddSheet(b.dataset.add); });
-    });
-    listEl.querySelectorAll('[data-offline]').forEach(function (b) {
-      b.addEventListener('click', async function () {
-        b.disabled = true;
-        try {
-          if (isOffline(b.dataset.offline)) await removeOffline(b.dataset.offline);
-          else await saveOffline(b.dataset.offline);
-        } catch (e) { alert('Could not save offline. Check your connection.'); }
-        render();
-      });
     });
     listEl.querySelectorAll('[data-delete]').forEach(function (b) {
       b.addEventListener('click', function () { deleteSong(b.dataset.delete); });
@@ -581,7 +566,6 @@ function toggleFav(id) {
   renderViews(); render(); syncNowFav();
 }
 
-var offlineIds = store.get('offlineIds', []);
 var hiddenIds = store.get('hiddenIds', []);
 function deleteSong(id) {
   if (!confirm('Delete this song from the player?')) return;
@@ -606,46 +590,12 @@ function deleteSong(id) {
     hideLocally('Could not reach the server, so the song was only hidden on this device.');
   });
 }
-function isOffline(id) { return offlineIds.includes(id); }
-async function saveOffline(id) {
-  var cache = await caches.open('offline-songs');
-  var url = '/stream/' + encodeURIComponent(id);
-  var res = await fetch(url);
-  if (!res.ok) throw new Error('download failed');
-  await cache.put(url, res);
-  if (!isOffline(id)) { offlineIds.push(id); store.set('offlineIds', offlineIds); }
-  renderViews(); render();
-}
-async function removeOffline(id) {
-  var cache = await caches.open('offline-songs');
-  await cache.delete('/stream/' + encodeURIComponent(id));
-  offlineIds = offlineIds.filter(function (x) { return x !== id; });
-  store.set('offlineIds', offlineIds);
-  renderViews(); render();
-}
-var playSeq = 0;
-var currentBlobUrl = null;
-async function playTrack(id, order) {
+function playTrack(id, order) {
   var t = byId(id);
   if (!t) return;
-  var seq = ++playSeq;
   currentId = id;
   if (order) playOrder = order;
-  var src = '/stream/' + encodeURIComponent(id);
-  var blobUrl = null;
-  try {
-    var cache = await caches.open('offline-songs');
-    var hit = await cache.match(src);
-    if (hit) blobUrl = URL.createObjectURL(await hit.blob());
-  } catch (e) {}
-  // A newer tap won while the cache lookup was in flight; drop this one.
-  if (seq !== playSeq) {
-    if (blobUrl) URL.revokeObjectURL(blobUrl);
-    return;
-  }
-  if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
-  currentBlobUrl = blobUrl;
-  audio.src = blobUrl || src;
+  audio.src = '/stream/' + encodeURIComponent(id);
   audio.playbackRate = speeds[speedIdx];
   audio.play().catch(function () {});
   document.getElementById('now').textContent = t.title;
@@ -698,8 +648,6 @@ function openAddSheet(id) {
   sheetCard.innerHTML =
     '<h2 dir="auto">' + esc(t.title) + '</h2><div class="sub" dir="auto">' + esc(t.performer || '') + ' · ' + esc(infoLine(t)) + '</div>' +
     '<button class="row" id="sheetQueue"><svg width="18" height="18"><use href="#i-list"/></svg> Play next (queue)</button>' +
-    '<button class="row" id="sheetOffline"><svg width="18" height="18"><use href="#i-download"/></svg> ' +
-      (isOffline(id) ? 'Remove offline' : 'Save offline') + '</button>' +
     '<a class="row" href="/download/' + encodeURIComponent(id) + '"><svg width="18" height="18"><use href="#i-download"/></svg> Download as file</a>' +
     '<button class="row" id="sheetDelete" style="color:#ff8fa3"><svg width="18" height="18"><use href="#i-trash"/></svg> Delete song</button>' +
     (channelLink(t)
@@ -713,11 +661,6 @@ function openAddSheet(id) {
     }).join('') +
     '<button class="row" id="sheetNew"><svg width="18" height="18"><use href="#i-plus"/></svg> New playlist…</button>';
   sheet.classList.add('open');
-  document.getElementById('sheetOffline').addEventListener('click', async function () {
-    this.textContent = 'Working…';
-    try { if (isOffline(id)) await removeOffline(id); else await saveOffline(id); } catch (e) {}
-    closeSheet();
-  });
   document.getElementById('sheetDelete').addEventListener('click', function () {
     closeSheet(); deleteSong(id);
   });
@@ -889,8 +832,6 @@ load();
   async function renderStorage() {
     var el = document.getElementById('storageCard');
     if (!el) return;
-    var offline = allTracks.filter(function (t) { return isOffline(t.id); });
-    var offlineBytes = offline.reduce(function (n, t) { return n + (t.file_size || 0); }, 0);
     var estimate = '';
     try {
       if (navigator.storage && navigator.storage.estimate) {
@@ -900,43 +841,19 @@ load();
       }
     } catch (e) {}
     var html = '<div class="card"><h3>Storage & cache</h3>' +
-      '<div class="meta">Offline songs: ' + offline.length + ' · ' + fmtMB(offlineBytes) + '</div>' +
       (estimate ? '<div class="meta">' + esc(estimate) + '</div>' : '') +
       '<div class="meta">Favorites: ' + favorites.length + ' · Playlists: ' +
       Object.keys(playlists).length + ' · Hidden songs: ' + hiddenIds.length + '</div>';
-    if (offline.length) {
-      html += offline.map(function (t) {
-        return '<div class="chanrow"><div class="meta"><b dir="auto">' + esc(t.title) + '</b>' +
-          '<div class="sub" dir="auto">' + esc(t.performer || 'Unknown artist') + ' · ' +
-          fmtMB(t.file_size || 0) + '</div></div>' +
-          '<button class="pillbtn" data-unoffline="' + esc(t.id) + '" style="background:#2a3042">Remove</button></div>';
-      }).join('');
-    } else {
-      html += '<div class="meta" style="margin-top:8px">No offline songs yet. Use the download button on any song.</div>';
-    }
     html += '<div class="chanrow" style="border-top:0">' +
-      '<button class="pillbtn" id="clearOffline" style="background:#2a3042">Delete offline songs</button>' +
       '<button class="pillbtn" id="clearCache" style="background:#2a3042">Clear app cache</button>' +
       '<button class="pillbtn" id="enableNotify" style="background:#2a3042">Resume notification</button>' +
       '<button class="pillbtn" id="restoreHidden" style="background:#2a3042">Show hidden songs</button></div>' +
-      '<div class="meta">App cache = saved page only. Offline songs stay unless you delete them here.</div></div>';
+      '<div class="meta">App cache = saved page and song list only.</div></div>';
     el.innerHTML = html;
-    el.querySelectorAll('[data-unoffline]').forEach(function (b) {
-      b.addEventListener('click', async function () {
-        await removeOffline(b.dataset.unoffline); renderStorage();
-      });
-    });
-    document.getElementById('clearOffline').addEventListener('click', async function () {
-      if (!confirm('Delete offline songs?')) return;
-      await caches.delete('offline-songs');
-      offlineIds = []; store.set('offlineIds', offlineIds);
-      renderViews(); render(); renderStorage();
-    });
     document.getElementById('clearCache').addEventListener('click', async function () {
       var keys = await caches.keys();
-      await Promise.all(keys.filter(function (k) { return k !== 'offline-songs'; })
-        .map(function (k) { return caches.delete(k); }));
-      alert('App cache cleared. Your offline songs were kept.');
+      await Promise.all(keys.map(function (k) { return caches.delete(k); }));
+      alert('App cache cleared.');
       renderStorage();
     });
     document.getElementById('enableNotify').addEventListener('click', async function () {

@@ -27,7 +27,7 @@ serves the player, and D1 stores only song metadata.
 - **Player:** public and mobile-first, with search, covers, playlists,
   favorites, queue, shuffle, repeat, seeking, download, view-in-channel,
   and lock-screen controls. Anyone with the link can listen; only the
-  owner manages channels.
+  owner manages channels. Installable as a PWA.
 - **Settings tab:** add/remove channels, per-channel auto-scan interval,
   scan now / full rescan, import history, and duplicate decisions.
   Unlock it with the private link the bot sends for `/settings`
