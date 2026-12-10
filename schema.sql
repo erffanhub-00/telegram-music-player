@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS channel_imports (
   skipped_non_audio INTEGER NOT NULL DEFAULT 0,
   failed INTEGER NOT NULL DEFAULT 0,
   empty_batches INTEGER NOT NULL DEFAULT 0,
+  progress_message_id INTEGER,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );

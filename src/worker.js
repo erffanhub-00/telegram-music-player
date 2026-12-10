@@ -717,37 +717,103 @@ async function migrateRange(env, source, from, to) {
       : Promise.resolve();
 
   const result = { added: 0, copied_hidden: 0, awaiting_approval: 0, skipped_exact: 0, skipped_non_audio: 0, failed: 0 };
-  for (let id = from; id <= to; id++) {
-    const inspected = await telegram(env, 'forwardMessage', {
-      chat_id: dumpChat,
-      from_chat_id: source,
-      message_id: id,
+  const ids = [];
+  for (let id = from; id <= to; id++) ids.push(id);
+  let cursor = 0;
+  async function worker() {
+    while (cursor < ids.length) {
+      const id = ids[cursor++];
+      const inspected = await telegram(env, 'forwardMessage', {
+        chat_id: dumpChat,
+        from_chat_id: source,
+        message_id: id,
+        disable_notification: true,
+      });
+      if (!inspected.ok) { result.failed++; continue; }
+      const track = extractTrack(inspected.result, 'incoming');
+      const sourceKeys = [`${source}:${id}`, ...sourceIdentities(inspected.result)];
+      await telegram(env, 'deleteMessage', {
+        chat_id: dumpChat,
+        message_id: inspected.result.message_id,
+      });
+      if (!track) { result.skipped_non_audio++; continue; }
+      const outcome = await ingestCandidate(env, {
+        track,
+        sourceKeys,
+        copyFrom: { chat_id: source, message_id: id },
+        reply,
+      });
+      if (outcome.status in result) result[outcome.status]++;
+      else result.failed++;
+    }
+  }
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return result;
+}
+
+
+function progressBar(pct) {
+  const filled = Math.round(Math.min(100, Math.max(0, pct)) / 10);
+  return '█'.repeat(filled) + '░'.repeat(10 - filled);
+}
+function importProgressText(job) {
+  const scanned = Math.max(0, job.next_id - 1);
+  const pct = job.last_id ? Math.min(100, Math.floor((scanned / job.last_id) * 100)) : null;
+  const head = pct === null
+    ? `📥 Importing ${job.source_chat_id}\n${progressBar(0)} scanning… ${scanned} posts checked`
+    : `📥 Importing ${job.source_chat_id}\n${progressBar(pct)} ${pct}%  (${scanned}/${job.last_id} posts)`;
+  return head +
+    `\n🎵 Added: ${job.added}   🙈 Hidden >20MB: ${job.copied_hidden}` +
+    `\n⚠️ Waiting approval: ${job.awaiting_approval}   ♻️ Duplicates: ${job.skipped_exact}` +
+    `\n⏭ Non-song: ${job.skipped_non_audio}   ❌ Failed: ${job.failed}`;
+}
+function importKeyboard() {
+  return { inline_keyboard: [[
+    { text: '🔄 Refresh', callback_data: 'menu:imports' },
+    { text: '⛔ Cancel import', callback_data: 'menu:cancelimport' },
+  ]] };
+}
+// Estimate the last post id of a private channel by probing (forward+delete),
+// so progress can show a real percentage.
+async function probeLastPostId(env, source) {
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+  const exists = async (id) => {
+    const r = await telegram(env, 'forwardMessage', {
+      chat_id: dumpChat, from_chat_id: source, message_id: id,
       disable_notification: true,
     });
-    if (!inspected.ok) {
-      result.failed++;
-      continue;
+    if (r.ok) {
+      await telegram(env, 'deleteMessage', { chat_id: dumpChat, message_id: r.result.message_id });
     }
-    const track = extractTrack(inspected.result, 'incoming');
-    const sourceKeys = [`${source}:${id}`, ...sourceIdentities(inspected.result)];
-    await telegram(env, 'deleteMessage', {
-      chat_id: dumpChat,
-      message_id: inspected.result.message_id,
-    });
-    if (!track) {
-      result.skipped_non_audio++;
-      continue;
-    }
-    const outcome = await ingestCandidate(env, {
-      track,
-      sourceKeys,
-      copyFrom: { chat_id: source, message_id: id },
-      reply,
-    });
-    if (outcome.status in result) result[outcome.status]++;
-    else result.failed++;
+    return r.ok;
+  };
+  if (!(await exists(1))) return 0;
+  let lo = 1, hi = 250;
+  while (hi <= 200000 && (await exists(hi))) { lo = hi; hi *= 2; }
+  while (hi - lo > 25) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (await exists(mid)) lo = mid; else hi = mid;
   }
-  return result;
+  return hi;
+}
+async function updateProgressMessage(env, job) {
+  const text = importProgressText(job);
+  if (job.progress_message_id) {
+    const edited = await telegram(env, 'editMessageText', {
+      chat_id: env.OWNER_ID, message_id: job.progress_message_id,
+      text, reply_markup: importKeyboard(),
+    });
+    if (edited.ok) return job.progress_message_id;
+  }
+  const sent = await telegram(env, 'sendMessage', {
+    chat_id: env.OWNER_ID, text, reply_markup: importKeyboard(),
+  });
+  if (sent.ok) {
+    await env.DB.prepare('UPDATE channel_imports SET progress_message_id = ? WHERE id = ?')
+      .bind(sent.result.message_id, job.id).run().catch(() => {});
+    return sent.result.message_id;
+  }
+  return null;
 }
 
 // ---------- Whole-channel import ----------
@@ -777,9 +843,9 @@ async function startChannelImport(env, arg, reply) {
     const preview = await fetch(`https://t.me/s/${channel.username}`).catch(() => null);
     if (preview?.ok) lastId = parseLatestPostId(await preview.text(), channel.username);
   }
-  // Unknown last post (private channel given by raw id): last_id 0 means
-  // scan in batches until two empty batches in a row mark the end.
-  if (!lastId) lastId = 0;
+  // Unknown last post (private channel given by raw id): probe for it so
+  // progress shows a percentage; 0 = could not probe, scan until empty.
+  if (!lastId) lastId = await probeLastPostId(env, channel.chat_id).catch(() => 0);
 
   const existing = await env.DB.prepare(
     "SELECT id, next_id, last_id FROM channel_imports WHERE source_chat_id = ? AND status = 'active'",
@@ -793,78 +859,100 @@ async function startChannelImport(env, arg, reply) {
     );
   }
 
+  const jobId = randomId();
   await env.DB.prepare(
     `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
      VALUES (?, ?, 'active', 1, ?)`,
   )
-    .bind(randomId(), String(channel.chat_id), lastId)
+    .bind(jobId, String(channel.chat_id), lastId)
     .run();
+  const job = await env.DB.prepare('SELECT * FROM channel_imports WHERE id = ?')
+    .bind(jobId).first();
+  await updateProgressMessage(env, job);
   return reply(
-    `Import started for ${channel.chat_id}: ` +
-      (lastId ? `scanning ${lastId} posts in batches. ` : 'scanning all posts in batches until the end. ') +
-      'Songs will appear in your channel and the player; suspected duplicates will ask for your approval. ' +
-      'If nothing arrives, add this bot as admin in that channel.',
+    `🚀 Import started for ${channel.chat_id}` +
+      (lastId ? ` — about ${lastId} posts to scan.` : '.') +
+      ' Progress updates in the message above; suspected duplicates will ask for your approval.',
   );
 }
 
-// One batch per cron minute, oldest import first, resuming from next_id.
+// Imports run in batches back-to-back for most of each cron minute
+// (4 posts in parallel), resuming from next_id, editing one live
+// progress message with percentage and counts.
 async function processImportBatch(env) {
-  const job = await env.DB.prepare(
-    "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at LIMIT 1",
-  ).first();
-  if (!job) return;
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 45000) {
+    const job = await env.DB.prepare(
+      "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at LIMIT 1",
+    ).first();
+    if (!job) return;
 
-  const from = job.next_id;
-  const to = job.last_id ? Math.min(job.last_id, from + 49) : from + 49;
-  const result = await migrateRange(env, job.source_chat_id, from, to);
-  const found =
-    result.added + result.copied_hidden + result.awaiting_approval +
-    result.skipped_exact + result.skipped_non_audio;
-  const emptyBatches = found ? 0 : (job.empty_batches || 0) + 1;
-  const done =
-    (job.last_id && to >= job.last_id) ||
-    (!job.last_id && from > 1 && emptyBatches >= 2);
-  const nothingWorked =
-    from === 1 &&
-    result.added + result.copied_hidden + result.awaiting_approval +
-      result.skipped_exact + result.skipped_non_audio === 0;
+    if (!job.last_id && job.next_id === 1) {
+      const probed = await probeLastPostId(env, job.source_chat_id).catch(() => 0);
+      if (probed) {
+        await env.DB.prepare('UPDATE channel_imports SET last_id = ? WHERE id = ?')
+          .bind(probed, job.id).run();
+        job.last_id = probed;
+      }
+    }
 
-  await env.DB.prepare(
-    `UPDATE channel_imports SET
-       status = ?, next_id = ?,
-       added = added + ?, copied_hidden = copied_hidden + ?,
-       awaiting_approval = awaiting_approval + ?, skipped_exact = skipped_exact + ?,
-       skipped_non_audio = skipped_non_audio + ?, failed = failed + ?,
-       empty_batches = ?, updated_at = unixepoch()
-     WHERE id = ?`,
-  )
-    .bind(
-      nothingWorked ? 'failed' : done ? 'done' : 'active',
-      to + 1,
-      result.added, result.copied_hidden, result.awaiting_approval,
-      result.skipped_exact, result.skipped_non_audio, result.failed,
-      emptyBatches, job.id,
+    const from = job.next_id;
+    const to = job.last_id ? Math.min(job.last_id, from + 49) : from + 49;
+    const result = await migrateRange(env, job.source_chat_id, from, to);
+    const found =
+      result.added + result.copied_hidden + result.awaiting_approval +
+      result.skipped_exact + result.skipped_non_audio;
+    const emptyBatches = found ? 0 : (job.empty_batches || 0) + 1;
+    const done =
+      (job.last_id && to >= job.last_id) ||
+      (!job.last_id && from > 1 && emptyBatches >= 2);
+    const nothingWorked = from === 1 && found === 0;
+
+    await env.DB.prepare(
+      `UPDATE channel_imports SET
+         status = ?, next_id = ?,
+         added = added + ?, copied_hidden = copied_hidden + ?,
+         awaiting_approval = awaiting_approval + ?, skipped_exact = skipped_exact + ?,
+         skipped_non_audio = skipped_non_audio + ?, failed = failed + ?,
+         empty_batches = ?, updated_at = unixepoch()
+       WHERE id = ?`,
     )
-    .run();
+      .bind(
+        nothingWorked ? 'failed' : done ? 'done' : 'active',
+        to + 1,
+        result.added, result.copied_hidden, result.awaiting_approval,
+        result.skipped_exact, result.skipped_non_audio, result.failed,
+        emptyBatches, job.id,
+      )
+      .run();
 
-  if (nothingWorked) {
-    await telegram(env, 'sendMessage', {
-      chat_id: env.OWNER_ID,
-      text:
-        `Import of ${job.source_chat_id} stopped: I cannot read that channel. ` +
-        'Add this bot as admin there, then send the channel again.',
-    });
-  } else if (done) {
     const totals = await env.DB.prepare('SELECT * FROM channel_imports WHERE id = ?')
-      .bind(job.id)
-      .first();
-    await telegram(env, 'sendMessage', {
-      chat_id: env.OWNER_ID,
-      text:
-        `Import finished for ${job.source_chat_id}: ${totals.added} songs added, ` +
-        `${totals.copied_hidden} hidden over 20 MB, ${totals.awaiting_approval} waiting for approval, ` +
-        `${totals.skipped_exact} exact duplicates skipped, ${totals.skipped_non_audio} non-song posts skipped.`,
-    });
+      .bind(job.id).first();
+    if (nothingWorked) {
+      await telegram(env, 'sendMessage', {
+        chat_id: env.OWNER_ID,
+        text:
+          `⛔ Import of ${job.source_chat_id} stopped: I cannot read that channel. ` +
+          'Add this bot as admin there, then send the channel again.',
+      });
+      return;
+    }
+    if (done) {
+      const finalText =
+        `✅ Import finished for ${job.source_chat_id}\n${progressBar(100)} 100%\n` +
+        `🎵 Added: ${totals.added}   🙈 Hidden >20MB: ${totals.copied_hidden}\n` +
+        `⚠️ Waiting approval: ${totals.awaiting_approval}   ♻️ Duplicates skipped: ${totals.skipped_exact}\n` +
+        `⏭ Non-song skipped: ${totals.skipped_non_audio}   ❌ Failed: ${totals.failed}`;
+      if (totals.progress_message_id) {
+        await telegram(env, 'editMessageText', {
+          chat_id: env.OWNER_ID, message_id: totals.progress_message_id, text: finalText,
+        });
+      } else {
+        await telegram(env, 'sendMessage', { chat_id: env.OWNER_ID, text: finalText });
+      }
+      continue;
+    }
+    await updateProgressMessage(env, totals);
   }
 }
 
@@ -873,9 +961,7 @@ async function importStatusText(env) {
     "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at",
   ).all();
   if (!results.length) return 'No channel import is running.';
-  return results
-    .map((job) => `${job.source_chat_id}: post ${job.next_id} of ${job.last_id}, ${job.added} songs added so far.`)
-    .join('\n');
+  return results.map((job) => importProgressText(job)).join('\n\n');
 }
 
 async function cancelImports(env, reply) {
