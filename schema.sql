@@ -35,9 +35,11 @@ CREATE TABLE IF NOT EXISTS ingest_sources (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
--- In-flight ingests. status 'indexing'/'indexed' is a reservation that blocks
--- double-forwards while indexing catches up; status 'awaiting_approval' is a
--- suspected duplicate waiting for the owner's Add / Skip decision.
+-- In-flight ingests. status 'indexing' is a short-lived reservation that
+-- blocks double-forwards while indexing catches up (deleted when done;
+-- stale ones are cleaned up); status 'awaiting_approval' is a suspected
+-- duplicate waiting for the owner's Add / Skip decision, and 'skipping'
+-- is the atomic claim while a Skip/expiry is being recorded.
 CREATE TABLE IF NOT EXISTS pending_ingests (
   id TEXT PRIMARY KEY,
   dedupe_key TEXT NOT NULL UNIQUE,
@@ -105,6 +107,13 @@ CREATE INDEX IF NOT EXISTS idx_pending_status
   ON pending_ingests (status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_imports_source_status
   ON channel_imports (source_chat_id, status);
+-- One active import per channel, enforced by the database: the
+-- check-then-insert in the Worker races with itself (manual add vs
+-- auto-rescan), and two active jobs would scan the same range twice.
+-- Note: creating this on a database that already has duplicate active
+-- imports fails until the duplicates are cancelled/removed.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_imports_one_active
+  ON channel_imports (source_chat_id) WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS idx_tracks_title_norm
   ON tracks (title_norm);
 CREATE INDEX IF NOT EXISTS idx_tracks_duplicate_of

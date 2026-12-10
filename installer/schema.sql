@@ -8,7 +8,9 @@
 -- because automatic updates are mandatory for every installed player.
 -- New setup/update credentials are staged in pending_* and committed over
 -- cf_* only after a successful deploy, so a failed reinstall never breaks
--- an installed player's mandatory auto-updates.
+-- an installed player's mandatory auto-updates. A revoked token is
+-- replaced the same way via /update (or /update token). /forget deletes
+-- the user's row here entirely; their player on their own account stays.
 CREATE TABLE IF NOT EXISTS installer_users (
   user_id TEXT PRIMARY KEY,
   chat_id TEXT,
@@ -31,6 +33,16 @@ CREATE TABLE IF NOT EXISTS installer_users (
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
+-- Telegram webhook dedupe: one row per claimed update_id, pruned after
+-- 7 days by the daily cron. INSERT OR IGNORE is the atomic claim that
+-- stops a retried delivery from re-running a step or deploying twice.
+CREATE TABLE IF NOT EXISTS installer_processed_updates (
+  update_id INTEGER PRIMARY KEY,
+  processed_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
 -- Existing installer databases: the worker adds any missing columns above
--- idempotently at startup (PRAGMA table_info + ALTER TABLE ... ADD COLUMN),
--- so re-running this file or upgrading never mixes or duplicates data.
+-- idempotently at startup (PRAGMA table_info + ALTER TABLE ... ADD COLUMN,
+-- tolerating duplicate-column races between isolates, and backfilling
+-- updated_at = 0 rows left by older inserts), so re-running this file or
+-- upgrading never mixes or duplicates data.
