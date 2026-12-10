@@ -22,7 +22,7 @@ import {
   SUSPECTED_THRESHOLD,
   MAX_STREAM_BYTES,
 } from './tracks.js';
-import { PLAYER_HTML } from './pages.js';
+import { PLAYER_HTML, MANIFEST, ICON_SVG, SERVICE_WORKER } from './pages.js';
 
 
 export default {
@@ -31,6 +31,17 @@ export default {
     try {
       if (url.pathname === '/webhook' && request.method === 'POST') return handleWebhook(request, env);
       if (url.pathname === '/') return html(PLAYER_HTML);
+      if (url.pathname === '/manifest.webmanifest') {
+        return new Response(MANIFEST, { headers: { 'content-type': 'application/manifest+json' } });
+      }
+      if (url.pathname === '/icon.svg') {
+        return new Response(ICON_SVG, { headers: { 'content-type': 'image/svg+xml' } });
+      }
+      if (url.pathname === '/sw.js') {
+        return new Response(SERVICE_WORKER, {
+          headers: { 'content-type': 'application/javascript', 'cache-control': 'no-cache' },
+        });
+      }
 
       if (url.pathname === '/api/tracks') return listTracks(url, env);
       if (url.pathname === '/api/channels') return listChannels(env);
