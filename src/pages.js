@@ -73,6 +73,11 @@ const STYLE = `
     padding: 8px 16px; font-size: 14px; cursor: pointer; flex: none; }
   .bar { height: 8px; background: var(--surface2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
   .bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .5s; }
+  .tabs { display: flex; gap: 6px; margin-top: 16px; background: var(--surface);
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px; width: fit-content; }
+  .tab { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 14px;
+    padding: 8px 20px; border-radius: 999px; cursor: pointer; }
+  .tab.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; font-weight: 650; }
   .card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px;
     padding: 16px; margin-top: 14px; }
   .card h3 { margin: 0 0 10px; font-size: 15px; }
@@ -197,10 +202,12 @@ export const PLAYER_HTML = `<!doctype html>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23ff3b5c'/%3E%3Cstop offset='1' stop-color='%23ff7a59'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='url(%23g)'/%3E%3Cpath d='M26 44V20l18-4v22' fill='none' stroke='white' stroke-width='4' stroke-linejoin='round'/%3E%3Ccircle cx='21' cy='44' r='6' fill='white'/%3E%3Ccircle cx='39' cy='38' r='6' fill='white'/%3E%3C/svg%3E">
 <style>${STYLE}</style></head>
 <body>${ICONS}<main>
-<header><h1>My Music<span class="dot">.</span></h1><span class="stats" id="stats"></span>
-<button id="settingsBtn" class="iconbtn" style="margin-left:auto" title="Settings" aria-label="Settings"><svg width="20" height="20"><use href="#i-gear"/></svg></button></header>
+<header><h1>My Music<span class="dot">.</span></h1><span class="stats" id="stats"></span></header>
+<nav class="tabs">
+  <button id="tabPlayer" class="tab on">Player</button>
+  <button id="tabSettings" class="tab">Settings</button>
+</nav>
 <section id="settings" style="display:none">
-  <h2 style="margin:18px 0 8px;font-size:18px">Settings</h2>
   <div id="settingsLocked" class="meta">Locked. Send <b>/settings</b> to the bot and open the private link it gives you.</div>
   <div id="settingsBody" style="display:none">
     <div class="searchbar" style="margin-top:10px">
@@ -213,6 +220,7 @@ export const PLAYER_HTML = `<!doctype html>
   </div>
 </section>
 
+<div id="playerTab">
 <div class="searchbar">
   <svg width="20" height="20"><use href="#i-search"/></svg>
   <input type="search" id="search" placeholder="Search title, artist, caption…" autocomplete="off">
@@ -226,6 +234,7 @@ export const PLAYER_HTML = `<!doctype html>
 <div class="queuebox" id="queuebox">
   <h2>Up next <button class="iconbtn" id="clearQueue" title="Clear queue" style="float:right;width:28px;height:28px"><svg width="15" height="15"><use href="#i-trash"/></svg></button></h2>
   <div id="queuelist"></div>
+</div>
 </div>
 </main>
 
@@ -378,7 +387,7 @@ function renderViews() {
     var count = allTracks.filter(function (t) {
       return String(t.id).startsWith(c.chat_id + ':');
     }).length;
-    if (count) chips.push({ key: 'channel:' + c.chat_id, label: (c.title || c.username || 'Channel') + ' · ' + c.chat_id + ' (' + count + ')' });
+    if (count) chips.push({ key: 'channel:' + c.chat_id, label: (c.title || c.username || 'Channel') + ' (' + count + ')' });
   });
   Object.keys(playlists).forEach(function (name) {
     chips.push({ key: 'playlist:' + name, label: name + ' (' + playlists[name].length + ')' });
@@ -703,15 +712,18 @@ load();
     document.getElementById('settingsLocked').style.display = 'none';
     document.getElementById('settingsBody').style.display = 'block';
     var active = data.imports.filter(function (j) { return j.status === 'active'; });
-    var attention = data.imports.filter(function (j) { return j.awaiting > 0; });
+    var approvals = data.approvals || [];
+    var nameOf = function (chatId) {
+      var c = (data.channels || []).find(function (x) { return x.chat_id === chatId; });
+      return c ? (c.title || c.username || 'Channel') : 'Channel';
+    };
     var html = '<div class="card"><h3>Channels</h3>';
     if (!(data.channels || []).length) html += '<div class="meta">No channels yet. Add one above.</div>';
     (data.channels || []).forEach(function (c) {
       var job = data.imports.find(function (j) { return j.source === c.chat_id; });
       html += '<div class="chanrow"><div class="meta"><b dir="auto">' +
         esc(c.title || c.username || 'Channel') + '</b>' +
-        '<div class="sub">' + esc(c.chat_id) +
-        (c.username ? ' · @' + esc(c.username) : '') + '</div></div>' +
+        '<div class="sub">' + (c.username ? '@' + esc(c.username) : 'Telegram channel') + '</div></div>' +
         (job && job.status === 'active'
           ? '<span class="badge live">Importing ' + (job.percent === null ? '' : job.percent + '%') + '</span>'
           : '<span class="badge">Auto-check every 6h</span>') +
@@ -724,12 +736,18 @@ load();
       }
     });
     html += '</div>';
-    if (attention.length) {
-      html += '<div class="card"><h3>Needs attention</h3>' + attention.map(function (j) {
-        return '<div class="chanrow"><span class="badge warn">' + j.awaiting +
-          ' possible duplicates</span><span class="meta">' + esc(j.source) +
-          ' — decide in the bot with Add anyway / Skip.</span></div>';
-      }).join('') + '</div>';
+    if (approvals.length) {
+      html += '<div class="card"><h3>Possible duplicates — your choice</h3>' +
+        approvals.map(function (a) {
+          return '<div class="chanrow"><div class="meta">' +
+            '<b dir="auto">' + esc(a.title) + '</b>' +
+            '<div class="sub" dir="auto">New from ' + esc(nameOf(a.from_chat_id)) +
+            (a.performer ? ' · ' + esc(a.performer) : '') + '</div>' +
+            '<div class="sub" dir="auto">Already in library: ' + esc(a.existing_title || '') +
+            (a.existing_performer ? ' · ' + esc(a.existing_performer) : '') + '</div></div>' +
+            '<button class="pillbtn" data-add="' + esc(a.id) + '">Add anyway</button>' +
+            '<button class="pillbtn" data-skip="' + esc(a.id) + '" style="background:#2a3042">Skip</button></div>';
+        }).join('') + '</div>';
     }
     html += '<div class="card"><h3>History</h3>';
     if (!data.imports.length) html += '<div class="meta">Nothing imported yet.</div>';
@@ -737,7 +755,7 @@ load();
       var when = job.created_at ? new Date(job.created_at * 1000).toLocaleString() : '';
       html += '<div class="chanrow"><span class="badge' +
         (job.status === 'active' ? ' live' : '') + '">' + esc(job.status) + '</span>' +
-        '<div class="meta"><b>' + esc(job.source) + '</b><div class="sub">' + esc(when) +
+        '<div class="meta"><b dir="auto">' + esc(nameOf(job.source)) + '</b><div class="sub">' + esc(when) +
         ' · ' + job.added + ' added · ' + job.duplicates + ' duplicates · ' +
         job.non_song + ' non-song · ' + job.failed + ' empty/deleted</div></div></div>';
     });
@@ -752,6 +770,15 @@ load();
           .then(function (r) { return r.json(); }).then(function (d) { msg(d.message || ''); refresh(); });
       });
     });
+    document.querySelectorAll('[data-add],[data-skip]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        fetch('/api/admin/decide', { method: 'POST', headers: headers(),
+          body: JSON.stringify({ id: b.dataset.add || b.dataset.skip,
+            action: b.dataset.add ? 'add' : 'skip' }) })
+          .then(function (r) { return r.json(); })
+          .then(function (d) { msg(d.message || ''); refresh(); load(); });
+      });
+    });
     document.querySelectorAll('[data-remove]').forEach(function (b) {
       b.addEventListener('click', function () {
         if (!confirm('Remove this channel and its songs from the player?')) return;
@@ -763,21 +790,31 @@ load();
   }
   function refresh() {
     if (!token) return;
-    fetch('/api/admin/imports', { headers: headers() })
-      .then(function (r) { if (!r.ok) throw new Error('locked'); return r.json(); })
-      .then(renderImports)
+    Promise.all([
+      fetch('/api/admin/imports', { headers: headers() })
+        .then(function (r) { if (!r.ok) throw new Error('locked'); return r.json(); }),
+      fetch('/api/admin/approvals', { headers: headers() })
+        .then(function (r) { return r.ok ? r.json() : { approvals: [] }; }),
+    ]).then(function (parts) {
+      parts[0].approvals = parts[1].approvals || [];
+      renderImports(parts[0]);
+    })
       .catch(function () {
         document.getElementById('settingsLocked').style.display = 'block';
         document.getElementById('settingsBody').style.display = 'none';
       });
   }
-  document.getElementById('settingsBtn').addEventListener('click', function () {
-    var open = panel.style.display === 'none';
-    panel.style.display = open ? 'block' : 'none';
-    if (open) { refresh(); timer = setInterval(refresh, 5000); }
+  function showTab(settings) {
+    panel.style.display = settings ? 'block' : 'none';
+    document.getElementById('playerTab').style.display = settings ? 'none' : 'block';
+    document.getElementById('tabSettings').classList.toggle('on', settings);
+    document.getElementById('tabPlayer').classList.toggle('on', !settings);
+    if (settings) { refresh(); timer = setInterval(refresh, 5000); }
     else if (timer) clearInterval(timer);
-  });
-  if (hashMatch) document.getElementById('settingsBtn').click();
+  }
+  document.getElementById('tabSettings').addEventListener('click', function () { showTab(true); });
+  document.getElementById('tabPlayer').addEventListener('click', function () { showTab(false); });
+  if (hashMatch) showTab(true);
   document.getElementById('addChannelBtn').addEventListener('click', function () {
     var channel = document.getElementById('channelInput').value.trim();
     if (!channel) return msg('Enter a channel ID, @name or post link.');

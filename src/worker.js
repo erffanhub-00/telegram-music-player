@@ -59,6 +59,22 @@ export default {
           await env.DB.prepare('DELETE FROM channels WHERE chat_id = ?').bind(chatId).run();
           return json({ ok: true, message: 'Channel removed from the player.' });
         }
+        if (url.pathname === '/api/admin/approvals') {
+          const { results } = await env.DB.prepare(
+            `SELECT p.id, p.title, p.performer, p.duration, p.file_size, p.from_chat_id,
+                    t.title AS existing_title, t.performer AS existing_performer,
+                    t.duration AS existing_duration, t.file_size AS existing_size
+             FROM pending_ingests p
+             LEFT JOIN tracks t ON t.source_key = p.suspected_of
+             WHERE p.status = 'awaiting_approval' ORDER BY p.expires_at`,
+          ).all();
+          return json({ approvals: results });
+        }
+        if (url.pathname === '/api/admin/decide' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const result = await decideApproval(env, String(body.id || ''), String(body.action || ''));
+          return json(result, result.ok ? 200 : 400);
+        }
         if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
           const messages = [];
           await cancelImports(env, async (text) => { messages.push(text); return { ok: true }; });
@@ -475,6 +491,54 @@ async function handleMenuCallback(env, callback) {
   return reply(MENU_TEXT, { reply_markup: menuKeyboard() });
 }
 
+async function decideApproval(env, id, action) {
+  const pending = await env.DB.prepare(
+    "SELECT * FROM pending_ingests WHERE id = ? AND status = 'awaiting_approval'",
+  ).bind(id).first();
+  if (!pending) return { ok: false, message: 'Already handled.' };
+  if (action === 'skip') {
+    await env.DB.prepare('DELETE FROM pending_ingests WHERE id = ?').bind(id).run();
+    return { ok: true, message: `Skipped: ${describeTrack(pending)}` };
+  }
+  if (action !== 'add') return { ok: false, message: 'Unknown action.' };
+  const claimed = await env.DB.prepare(
+    "UPDATE pending_ingests SET status = 'copying', expires_at = unixepoch() + 86400 " +
+      "WHERE id = ? AND status = 'awaiting_approval'",
+  ).bind(id).run();
+  if (!claimed.meta?.changes) return { ok: false, message: 'Already handled.' };
+
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+  const inspected = await telegram(env, 'forwardMessage', {
+    chat_id: dumpChat, from_chat_id: pending.from_chat_id,
+    message_id: pending.from_message_id, disable_notification: true,
+  });
+  if (!inspected.ok) {
+    await env.DB.prepare("UPDATE pending_ingests SET status = 'awaiting_approval' WHERE id = ?")
+      .bind(id).run();
+    return { ok: false, message: 'Could not read that post. Try again.' };
+  }
+  const track = extractTrack(inspected.result, 'incoming');
+  await telegram(env, 'deleteMessage', {
+    chat_id: dumpChat, message_id: inspected.result.message_id,
+  });
+  const sourceKeys = JSON.parse(pending.source_keys || '[]');
+  const sourceKey =
+    sourceKeys.find((k) => /^(-?\d+|@[A-Za-z0-9_]+):\d+$/.test(k)) ||
+    `file:${pending.file_unique_id}`;
+  const channelMessageId = Number(sourceKey.split(':').pop()) || null;
+  if (track) {
+    await indexTrack(env,
+      { ...track, source_key: sourceKey, channel_message_id: channelMessageId },
+      channelMessageId);
+  }
+  for (const key of sourceKeys) {
+    await env.DB.prepare('INSERT OR IGNORE INTO ingest_sources (source_key) VALUES (?)')
+      .bind(key).run();
+  }
+  await env.DB.prepare("UPDATE pending_ingests SET status = 'copied' WHERE id = ?").bind(id).run();
+  return { ok: true, message: `Added: ${describeTrack(pending)}` };
+}
+
 async function handleApprovalCallback(env, callback) {
   const answer = (text) =>
     telegram(env, 'answerCallbackQuery', { callback_query_id: callback.id, text });
@@ -483,74 +547,15 @@ async function handleApprovalCallback(env, callback) {
   }
   const match = String(callback.data || '').match(/^(add|skip):([a-f0-9]+)$/);
   if (!match) return answer('Unknown action.');
-  const [, action, id] = match;
-
-  const pending = await env.DB.prepare(
-    "SELECT * FROM pending_ingests WHERE id = ? AND status = 'awaiting_approval'",
-  )
-    .bind(id)
-    .first();
-  if (!pending) return answer('This request has expired or was already handled.');
-
+  const result = await decideApproval(env, match[2], match[1]);
   const chatId = callback.message?.chat?.id;
   const messageId = callback.message?.message_id;
-  const edit = (text) =>
-    chatId && messageId
-      ? telegram(env, 'editMessageText', { chat_id: chatId, message_id: messageId, text })
-      : Promise.resolve();
-
-  if (action === 'skip') {
-    await env.DB.prepare('DELETE FROM pending_ingests WHERE id = ?').bind(id).run();
-    await edit(`Skipped duplicate: ${describeTrack(pending)}`);
-    return answer('Skipped.');
+  if (result.ok && chatId && messageId) {
+    await telegram(env, 'editMessageText', {
+      chat_id: chatId, message_id: messageId, text: result.message,
+    });
   }
-
-  const claimed = await env.DB.prepare(
-    "UPDATE pending_ingests SET status = 'copying', expires_at = unixepoch() + 86400 " +
-      "WHERE id = ? AND status = 'awaiting_approval'",
-  )
-    .bind(id)
-    .run();
-  if (!claimed.meta?.changes) return answer('Already handled.');
-
-  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
-  const inspected = await telegram(env, 'forwardMessage', {
-    chat_id: dumpChat,
-    from_chat_id: pending.from_chat_id,
-    message_id: pending.from_message_id,
-    disable_notification: true,
-  });
-  if (!inspected.ok) {
-    await env.DB.prepare("UPDATE pending_ingests SET status = 'awaiting_approval' WHERE id = ?")
-      .bind(id)
-      .run();
-    return answer('Could not read that post. Try again.');
-  }
-  const track = extractTrack(inspected.result, 'incoming');
-  await telegram(env, 'deleteMessage', {
-    chat_id: dumpChat,
-    message_id: inspected.result.message_id,
-  });
-  const sourceKeys = JSON.parse(pending.source_keys || '[]');
-  const sourceKey =
-    sourceKeys.find((k) => /^(-?\d+|@[A-Za-z0-9_]+):\d+$/.test(k)) ||
-    `file:${pending.file_unique_id}`;
-  const channelMessageId = Number(sourceKey.split(':').pop()) || null;
-  if (track) {
-    await indexTrack(
-      env,
-      { ...track, source_key: sourceKey, channel_message_id: channelMessageId },
-      channelMessageId,
-    );
-  }
-  for (const key of sourceKeys) {
-    await env.DB.prepare('INSERT OR IGNORE INTO ingest_sources (source_key) VALUES (?)')
-      .bind(key)
-      .run();
-  }
-  await env.DB.prepare("UPDATE pending_ingests SET status = 'copied' WHERE id = ?").bind(id).run();
-  await edit(`Added anyway: ${describeTrack(pending)}`);
-  return answer('Added.');
+  return answer(result.message);
 }
 
 async function findSuspectedDuplicate(env, track) {
