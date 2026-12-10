@@ -95,5 +95,8 @@ CREATE TABLE IF NOT EXISTS channels (
   chat_id TEXT PRIMARY KEY,
   title TEXT,
   username TEXT,
+  scan_interval_hours INTEGER NOT NULL DEFAULT 6,
+  last_scanned_id INTEGER NOT NULL DEFAULT 0,
+  last_checked_at INTEGER,
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );

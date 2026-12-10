@@ -216,7 +216,7 @@ export const PLAYER_HTML = `<!doctype html>
     </div>
     <div id="settingsMsg" class="meta" style="margin-top:10px"></div>
     <div id="importsList" style="margin-top:12px"></div>
-    <button id="cancelImportBtn" class="pillbtn" style="margin-top:10px">Cancel running import</button>
+    <button id="cancelImportBtn" class="pillbtn" style="margin-top:10px;display:none;background:#2a3042">Cancel running scan</button>
   </div>
 </section>
 
@@ -710,31 +710,14 @@ load();
   function renderImports(data) {
     document.getElementById('settingsLocked').style.display = 'none';
     document.getElementById('settingsBody').style.display = 'block';
-    var active = data.imports.filter(function (j) { return j.status === 'active'; });
     var approvals = data.approvals || [];
     var nameOf = function (chatId) {
       var c = (data.channels || []).find(function (x) { return x.chat_id === chatId; });
       return c ? (c.title || c.username || 'Channel') : 'Channel';
     };
-    var html = '<div class="card"><h3>Channels</h3>';
-    if (!(data.channels || []).length) html += '<div class="meta">No channels yet. Add one above.</div>';
-    (data.channels || []).forEach(function (c) {
-      var job = data.imports.find(function (j) { return j.source === c.chat_id; });
-      html += '<div class="chanrow"><div class="meta"><b dir="auto">' +
-        esc(c.title || c.username || 'Channel') + '</b>' +
-        '<div class="sub">' + (c.username ? '@' + esc(c.username) : 'Telegram channel') + '</div></div>' +
-        (job && job.status === 'active'
-          ? '<span class="badge live">Importing ' + (job.percent === null ? '' : job.percent + '%') + '</span>'
-          : '<span class="badge">Auto-check every 6h</span>') +
-        '<button class="pillbtn" data-rescan="' + esc(c.chat_id) + '">Rescan</button>' +
-        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#2a3042">Remove</button></div>';
-      if (job && job.status === 'active') {
-        html += '<div class="bar"><div style="width:' + (job.percent || 0) + '%"></div></div>' +
-          '<div class="meta">' + job.scanned + '/' + (job.last_id || '?') + ' posts · ' +
-          job.added + ' songs added</div>';
-      }
-    });
-    html += '</div>';
+    document.getElementById('cancelImportBtn').style.display =
+      data.imports.some(function (j) { return j.status === 'active'; }) ? 'inline-block' : 'none';
+    var html = '';
     if (approvals.length) {
       html += '<div class="card"><h3>Possible duplicates — your choice</h3>' +
         approvals.map(function (a) {
@@ -748,42 +731,78 @@ load();
             '<button class="pillbtn" data-skip="' + esc(a.id) + '" style="background:#2a3042">Skip</button></div>';
         }).join('') + '</div>';
     }
-    html += '<div class="card"><h3>History</h3>';
-    if (!data.imports.length) html += '<div class="meta">Nothing imported yet.</div>';
+    html += '<div class="card"><h3>Channels</h3>';
+    if (!(data.channels || []).length) html += '<div class="meta">No channels yet. Add one above.</div>';
+    (data.channels || []).forEach(function (c) {
+      var job = data.imports.find(function (j) { return j.source === c.chat_id && j.status === 'active'; });
+      var last = c.last_checked_at ? new Date(c.last_checked_at * 1000).toLocaleString() : 'never';
+      html += '<div class="chanrow"><div class="meta"><b dir="auto">' +
+        esc(c.title || c.username || 'Channel') + '</b>' +
+        '<div class="sub">' + (c.songs || 0) + ' songs · last checked ' + esc(last) + '</div></div>' +
+        (job ? '<span class="badge live">Scanning ' + (job.percent === null ? '' : job.percent + '%') + '</span>' : '') +
+        '</div>';
+      if (job) {
+        html += '<div class="bar"><div style="width:' + (job.percent || 0) + '%"></div></div>' +
+          '<div class="meta">' + job.scanned + '/' + (job.last_id || '?') + ' posts · ' +
+          job.added + ' new songs</div>';
+      }
+      html += '<div class="chanrow" style="border-top:0;padding-top:2px">' +
+        '<label class="meta">Auto-scan ' +
+        '<select data-interval="' + esc(c.chat_id) + '">' +
+        [[1,'every hour'],[6,'every 6 hours'],[12,'every 12 hours'],[24,'daily'],[0,'off']]
+          .map(function (o) {
+            return '<option value="' + o[0] + '"' +
+              (Number(c.scan_interval_hours) === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+          }).join('') + '</select></label>' +
+        '<button class="pillbtn" data-rescan="' + esc(c.chat_id) + '">Scan now</button>' +
+        '<button class="pillbtn" data-full="' + esc(c.chat_id) + '" style="background:#2a3042">Full rescan</button>' +
+        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#2a3042">Remove</button></div>';
+    });
+    html += '</div>';
+    html += '<details class="card"><summary style="cursor:pointer;font-weight:650">History</summary>';
+    if (!data.imports.length) html += '<div class="meta" style="margin-top:8px">Nothing imported yet.</div>';
     data.imports.forEach(function (job) {
       var when = job.created_at ? new Date(job.created_at * 1000).toLocaleString() : '';
       html += '<div class="chanrow"><span class="badge' +
         (job.status === 'active' ? ' live' : '') + '">' + esc(job.status) + '</span>' +
-        '<div class="meta"><b dir="auto">' + esc(nameOf(job.source)) + '</b><div class="sub">' + esc(when) +
-        ' · ' + job.added + ' added · ' + job.duplicates + ' duplicates · ' +
-        job.non_song + ' non-song · ' + job.failed + ' empty/deleted</div></div></div>';
+        '<div class="meta"><b dir="auto">' + esc(nameOf(job.source)) + '</b>' +
+        '<div class="sub">' + esc(when) + ' · ' + job.added + ' added · ' +
+        job.duplicates + ' duplicates</div></div></div>';
     });
-    html += '</div><div class="meta" style="margin-top:10px">Library: ' +
-      data.library.visible + ' songs · ' + data.library.hidden + ' hidden. ' +
-      'Channels are checked automatically every 6 hours for new songs.</div>';
+    html += '</details>';
     document.getElementById('importsList').innerHTML = html;
-    document.querySelectorAll('[data-rescan]').forEach(function (b) {
-      b.addEventListener('click', function () {
-        fetch('/api/admin/add-channel', { method: 'POST', headers: headers(),
-          body: JSON.stringify({ channel: b.dataset.rescan }) })
-          .then(function (r) { return r.json(); }).then(function (d) { msg(d.message || ''); refresh(); });
-      });
-    });
+
+    function post(path, body) {
+      return fetch(path, { method: 'POST', headers: headers(), body: JSON.stringify(body) })
+        .then(function (r) { return r.json(); })
+        .then(function (d) { msg(d.message || ''); refresh(); load(); });
+    }
     document.querySelectorAll('[data-add],[data-skip]').forEach(function (b) {
       b.addEventListener('click', function () {
-        fetch('/api/admin/decide', { method: 'POST', headers: headers(),
-          body: JSON.stringify({ id: b.dataset.add || b.dataset.skip,
-            action: b.dataset.add ? 'add' : 'skip' }) })
-          .then(function (r) { return r.json(); })
-          .then(function (d) { msg(d.message || ''); refresh(); load(); });
+        post('/api/admin/decide', { id: b.dataset.add || b.dataset.skip,
+          action: b.dataset.add ? 'add' : 'skip' });
+      });
+    });
+    document.querySelectorAll('[data-rescan]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        post('/api/admin/add-channel', { channel: b.dataset.rescan });
+      });
+    });
+    document.querySelectorAll('[data-full]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        post('/api/admin/add-channel', { channel: b.dataset.full, full: true });
+      });
+    });
+    document.querySelectorAll('[data-interval]').forEach(function (sel) {
+      sel.addEventListener('change', function () {
+        post('/api/admin/channel-settings',
+          { channel: sel.dataset.interval, interval_hours: Number(sel.value) });
       });
     });
     document.querySelectorAll('[data-remove]').forEach(function (b) {
       b.addEventListener('click', function () {
         if (!confirm('Remove this channel and its songs from the player?')) return;
-        fetch('/api/admin/remove-channel', { method: 'POST', headers: headers(),
-          body: JSON.stringify({ channel: b.dataset.remove }) })
-          .then(function (r) { return r.json(); }).then(function (d) { msg(d.message || ''); refresh(); load(); });
+        post('/api/admin/remove-channel', { channel: b.dataset.remove });
       });
     });
   }

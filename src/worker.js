@@ -44,7 +44,7 @@ export default {
           await startChannelImport(env, String(body.channel || ''), async (text) => {
             messages.push(text);
             return { ok: true };
-          });
+          }, Boolean(body.full));
           return json({ ok: true, message: messages.join('\n') });
         }
         if (url.pathname === '/api/admin/remove-channel' && request.method === 'POST') {
@@ -74,6 +74,15 @@ export default {
           const body = await request.json().catch(() => ({}));
           const result = await decideApproval(env, String(body.id || ''), String(body.action || ''));
           return json(result, result.ok ? 200 : 400);
+        }
+        if (url.pathname === '/api/admin/channel-settings' && request.method === 'POST') {
+          const body = await request.json().catch(() => ({}));
+          const hours = [0, 1, 6, 12, 24].includes(Number(body.interval_hours))
+            ? Number(body.interval_hours) : 6;
+          await env.DB.prepare(
+            'UPDATE channels SET scan_interval_hours = ? WHERE chat_id = ?',
+          ).bind(hours, String(body.channel || '')).run();
+          return json({ ok: true, message: hours ? `Auto-scan every ${hours}h.` : 'Auto-scan off.' });
         }
         if (url.pathname === '/api/admin/cancel-import' && request.method === 'POST') {
           const messages = [];
@@ -761,7 +770,7 @@ async function rememberChannel(env, chat) {
   ).bind(String(chat.id), chat.title || null, chat.username || null).run().catch(() => {});
 }
 
-async function startChannelImport(env, arg, reply) {
+async function startChannelImport(env, arg, reply, full = false) {
   const parts = String(arg).trim().split(/\s+/);
   const explicitLastId =
     parts.length > 1 && /^\d+$/.test(parts[1]) ? Number(parts[1]) : null;
@@ -796,12 +805,23 @@ async function startChannelImport(env, arg, reply) {
 
   const chatInfo = await telegram(env, 'getChat', { chat_id: channel.chat_id });
   if (chatInfo.ok) await rememberChannel(env, chatInfo.result);
+  const previous = full ? null : await env.DB.prepare(
+    `SELECT MAX(last_id) AS last_id FROM channel_imports
+     WHERE source_chat_id = ? AND status = 'done'`,
+  ).bind(String(channel.chat_id)).first().catch(() => null);
+  const startId = previous?.last_id ? previous.last_id + 1 : 1;
+  if (lastId && startId > lastId) {
+    await env.DB.prepare(
+      'UPDATE channels SET last_checked_at = unixepoch() WHERE chat_id = ?',
+    ).bind(String(channel.chat_id)).run().catch(() => {});
+    return reply('Already up to date — no new posts since the last scan.');
+  }
   const jobId = randomId();
   await env.DB.prepare(
     `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
-     VALUES (?, ?, 'active', 1, ?)`,
+     VALUES (?, ?, 'active', ?, ?)`,
   )
-    .bind(jobId, String(channel.chat_id), lastId)
+    .bind(jobId, String(channel.chat_id), startId, lastId)
     .run();
   const job = await env.DB.prepare('SELECT * FROM channel_imports WHERE id = ?')
     .bind(jobId).first();
@@ -877,6 +897,10 @@ async function processImportBatch(env) {
       return;
     }
     if (done) {
+      await env.DB.prepare(
+        `UPDATE channels SET last_scanned_id = MAX(last_scanned_id, ?),
+           last_checked_at = unixepoch() WHERE chat_id = ?`,
+      ).bind(totals.last_id || 0, job.source_chat_id).run().catch(() => {});
       const finalText =
         `✅ Import finished for ${job.source_chat_id}\n${progressBar(100)} 100%\n` +
         `🎵 Added: ${totals.added}   🙈 Hidden >20MB: ${totals.copied_hidden}\n` +
@@ -897,25 +921,68 @@ async function processImportBatch(env) {
 
 async function autoRescanDueChannels(env) {
   const due = await env.DB.prepare(
-    `SELECT source_chat_id, MAX(last_id) AS last_id, MAX(updated_at) AS updated_at
-     FROM channel_imports WHERE status = 'done'
-     GROUP BY source_chat_id
-     HAVING updated_at < unixepoch() - 21600
-     ORDER BY updated_at LIMIT 1`,
+    `SELECT c.chat_id, c.last_scanned_id FROM channels c
+     WHERE c.scan_interval_hours > 0
+       AND COALESCE(c.last_checked_at, 0) < unixepoch() - c.scan_interval_hours * 3600
+       AND NOT EXISTS (SELECT 1 FROM channel_imports i
+                       WHERE i.source_chat_id = c.chat_id AND i.status = 'active')
+     ORDER BY c.last_checked_at LIMIT 1`,
   ).first().catch(() => null);
-  if (!due) return;
-  const lastId = await probeLastPostId(env, due.source_chat_id).catch(() => 0);
-  if (!lastId || lastId <= due.last_id) {
-    // Nothing new: touch the record so we check again in 6 hours.
+  if (due) {
+    const lastId = await probeLastPostId(env, due.chat_id).catch(() => 0);
     await env.DB.prepare(
-      "UPDATE channel_imports SET updated_at = unixepoch() WHERE source_chat_id = ? AND status = 'done'",
-    ).bind(due.source_chat_id).run();
-    return;
+      'UPDATE channels SET last_checked_at = unixepoch() WHERE chat_id = ?',
+    ).bind(due.chat_id).run().catch(() => {});
+    if (lastId > (due.last_scanned_id || 0)) {
+      await env.DB.prepare(
+        `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
+         VALUES (?, ?, 'active', ?, ?)`,
+      ).bind(randomId(), due.chat_id, (due.last_scanned_id || 0) + 1, lastId).run();
+      return;
+    }
   }
-  await env.DB.prepare(
-    `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
-     VALUES (?, ?, 'active', ?, ?)`,
-  ).bind(randomId(), due.source_chat_id, due.last_id + 1, lastId).run();
+  await verifyExistingTracks(env);
+}
+
+// Rotating verification: songs whose channel post was deleted are hidden.
+async function verifyExistingTracks(env) {
+  const channel = await env.DB.prepare(
+    'SELECT chat_id FROM channels ORDER BY updated_at LIMIT 1',
+  ).first().catch(() => null);
+  if (!channel) return;
+  const { results } = await env.DB.prepare(
+    `SELECT source_key, channel_message_id FROM tracks
+     WHERE hidden = 0 AND source_key LIKE ? AND channel_message_id IS NOT NULL
+     ORDER BY updated_at LIMIT 50`,
+  ).bind(channel.chat_id + ':%').all().catch(() => ({ results: [] }));
+  if (!results.length) return;
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+  const forwarded = await telegram(env, 'forwardMessages', {
+    chat_id: dumpChat, from_chat_id: channel.chat_id,
+    message_ids: results.map((r) => r.channel_message_id),
+    disable_notification: true,
+  });
+  if (!forwarded.ok) return;
+  const alive = new Set(
+    (forwarded.result || []).map((m) => m.forward_origin?.message_id).filter(Boolean),
+  );
+  if (forwarded.result?.length) {
+    await telegram(env, 'deleteMessages', {
+      chat_id: dumpChat, message_ids: forwarded.result.map((m) => m.message_id),
+    });
+  }
+  for (const row of results) {
+    if (!alive.has(row.channel_message_id)) {
+      await env.DB.prepare(
+        "UPDATE tracks SET hidden = 1, hidden_reason = 'unavailable', updated_at = unixepoch() WHERE source_key = ?",
+      ).bind(row.source_key).run();
+    } else {
+      await env.DB.prepare('UPDATE tracks SET updated_at = unixepoch() WHERE source_key = ?')
+        .bind(row.source_key).run();
+    }
+  }
+  await env.DB.prepare('UPDATE channels SET updated_at = unixepoch() WHERE chat_id = ?')
+    .bind(channel.chat_id).run().catch(() => {});
 }
 
 async function importStatusText(env) {
@@ -1113,7 +1180,11 @@ async function verifySettingsToken(env, token) {
 }
 async function listChannels(env) {
   const { results } = await env.DB.prepare(
-    'SELECT chat_id, title, username FROM channels ORDER BY title',
+    `SELECT c.chat_id, c.title, c.username, c.scan_interval_hours,
+            c.last_scanned_id, c.last_checked_at,
+            (SELECT COUNT(*) FROM tracks t WHERE t.hidden = 0
+              AND t.source_key LIKE c.chat_id || ':%') AS songs
+     FROM channels c ORDER BY c.title`,
   ).all().catch(() => ({ results: [] }));
   for (const channel of results) {
     if (!channel.title) {
