@@ -431,13 +431,12 @@ function render() {
       '</p>';
   } else {
     listEl.innerHTML = viewTracks.map(function (t) {
-      var caption = t.caption ? String(t.caption).split('\\n')[0] : '';
       return '<div class="track' + (t.id === currentId ? ' active' : '') + '" data-id="' + esc(t.id) + '" role="button" tabindex="0">' +
         coverHtml(t, 'cover') +
         '<span class="meta">' +
           '<span class="title" dir="auto">' + esc(t.title) + '</span>' +
           '<span class="sub" dir="auto">' + esc(t.performer || 'Unknown artist') + '</span>' +
-          '<span class="info" dir="auto">' + esc(infoLine(t) + (caption ? ' · ' + caption : '')) + '</span>' +
+          '<span class="info" dir="auto">' + esc(infoLine(t)) + '</span>' +
         '</span>' +
         '<button class="iconbtn fav' + (isFav(t.id) ? ' on' : '') + '" data-fav="' + esc(t.id) + '" title="Favorite">' +
           '<svg width="19" height="19"><use href="#i-heart' + (isFav(t.id) ? '-fill' : '') + '"/></svg></button>' +
