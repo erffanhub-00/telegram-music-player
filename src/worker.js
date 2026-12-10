@@ -105,6 +105,19 @@ async function handleOwnerMessage(env, message) {
 
   const text = (message.text || '').trim();
   if (text === '/imports') return reply(await importStatusText(env));
+  if (/^\/backfill(\s|$)/i.test(text)) {
+    const [, fromRaw, toRaw] = text.split(/\s+/);
+    const from = Number(fromRaw) || 1;
+    const to = Number(toRaw) || from + 49;
+    if (from < 1 || to < from || to - from > 49) {
+      return reply('Use /backfill <from> <to>, at most 50 posts.');
+    }
+    const result = await scanTargetRange(env, from, to);
+    return reply(
+      `Backfill done: ${result.added} added, ${result.hidden} hidden, ` +
+        `${result.duplicates} duplicates, ${result.skipped} skipped, ${result.failed} failed.`,
+    );
+  }
   if (text === '/cancelimport') return cancelImports(env, reply);
   if (/^\/import(\s|$)/i.test(text) || parseChannelRef(text)) {
     return startChannelImport(env, text.replace(/^\/import\s*/i, ''), reply);
@@ -296,6 +309,14 @@ async function copyIntoChannel(env, { track, sourceKeys, copyFrom, dedupeKey, re
       .bind(key)
       .run();
   }
+  const copiedMessageId = copied.result?.message_id;
+  if (copiedMessageId) {
+    await indexTrack(
+      env,
+      { ...track, source_key: `${target}:${copiedMessageId}`, channel_message_id: copiedMessageId },
+      copiedMessageId,
+    );
+  }
   if (pendingId) {
     await env.DB.prepare("UPDATE pending_ingests SET status = 'copied' WHERE id = ?")
       .bind(pendingId)
@@ -367,8 +388,30 @@ async function handleApprovalCallback(env, callback) {
       .run();
   }
   await env.DB.prepare("UPDATE pending_ingests SET status = 'copied' WHERE id = ?").bind(id).run();
+  if (copied.result?.message_id) await indexCopiedPost(env, copied.result.message_id);
   await edit(`Added anyway: ${describeTrack(pending)}`);
   return answer('Added.');
+}
+
+// Read a post the bot just copied into the target channel (bots get no
+// channel_post update for their own posts) and index it.
+async function indexCopiedPost(env, channelMessageId) {
+  const target = targetChannelId(env);
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
+  if (!target || !dumpChat) return;
+  const inspected = await telegram(env, 'forwardMessage', {
+    chat_id: dumpChat,
+    from_chat_id: target,
+    message_id: channelMessageId,
+    disable_notification: true,
+  });
+  if (!inspected.ok) return;
+  const track = extractTrack(inspected.result, `${target}:${channelMessageId}`);
+  await telegram(env, 'deleteMessage', {
+    chat_id: dumpChat,
+    message_id: inspected.result.message_id,
+  });
+  if (track) await indexTrack(env, { ...track, channel_message_id: channelMessageId }, channelMessageId);
 }
 
 async function findSuspectedDuplicate(env, track) {
@@ -465,7 +508,12 @@ async function backfill(request, env) {
   if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to - from > 49) {
     return json({ error: 'give from_id and to_id, at most 50 ids per call' }, 400);
   }
+  return json(await scanTargetRange(env, from, to));
+}
 
+async function scanTargetRange(env, from, to) {
+  const target = targetChannelId(env);
+  const dumpChat = env.DUMP_CHAT_ID || env.OWNER_ID;
   const result = { added: 0, hidden: 0, duplicates: 0, skipped: 0, failed: 0 };
   for (let id = from; id <= to; id++) {
     const forwarded = await telegram(env, 'forwardMessage', {
@@ -490,7 +538,7 @@ async function backfill(request, env) {
     }
     await telegram(env, 'deleteMessage', { chat_id: dumpChat, message_id: message.message_id });
   }
-  return json(result);
+  return result;
 }
 
 // Migrate songs from an old channel into the target channel, in message-id
