@@ -817,7 +817,10 @@ async function processImportBatch(env) {
     const job = await env.DB.prepare(
       "SELECT * FROM channel_imports WHERE status = 'active' ORDER BY created_at LIMIT 1",
     ).first();
-    if (!job) return;
+    if (!job) {
+      await autoRescanDueChannels(env);
+      return;
+    }
 
     if (!job.last_id) {
       const probed = await probeLastPostId(env, job.source_chat_id).catch(() => 0);
@@ -885,6 +888,29 @@ async function processImportBatch(env) {
     }
     await updateProgressMessage(env, totals);
   }
+}
+
+async function autoRescanDueChannels(env) {
+  const due = await env.DB.prepare(
+    `SELECT source_chat_id, MAX(last_id) AS last_id, MAX(updated_at) AS updated_at
+     FROM channel_imports WHERE status = 'done'
+     GROUP BY source_chat_id
+     HAVING updated_at < unixepoch() - 21600
+     ORDER BY updated_at LIMIT 1`,
+  ).first().catch(() => null);
+  if (!due) return;
+  const lastId = await probeLastPostId(env, due.source_chat_id).catch(() => 0);
+  if (!lastId || lastId <= due.last_id) {
+    // Nothing new: touch the record so we check again in 6 hours.
+    await env.DB.prepare(
+      "UPDATE channel_imports SET updated_at = unixepoch() WHERE source_chat_id = ? AND status = 'done'",
+    ).bind(due.source_chat_id).run();
+    return;
+  }
+  await env.DB.prepare(
+    `INSERT INTO channel_imports (id, source_chat_id, status, next_id, last_id)
+     VALUES (?, ?, 'active', ?, ?)`,
+  ).bind(randomId(), due.source_chat_id, due.last_id + 1, lastId).run();
 }
 
 async function importStatusText(env) {
@@ -1084,6 +1110,16 @@ async function listChannels(env) {
   const { results } = await env.DB.prepare(
     'SELECT chat_id, title, username FROM channels ORDER BY title',
   ).all().catch(() => ({ results: [] }));
+  for (const channel of results) {
+    if (!channel.title) {
+      const info = await telegram(env, 'getChat', { chat_id: channel.chat_id });
+      if (info.ok) {
+        channel.title = info.result.title || null;
+        channel.username = info.result.username || null;
+        await rememberChannel(env, info.result);
+      }
+    }
+  }
   return json({ channels: results });
 }
 async function adminImports(env) {
@@ -1102,10 +1138,10 @@ async function adminImports(env) {
       added: job.added, hidden: job.copied_hidden,
       awaiting: job.awaiting_approval, duplicates: job.skipped_exact,
       non_song: job.skipped_non_audio, failed: job.failed,
+      created_at: job.created_at, updated_at: job.updated_at,
     })),
     library: { visible: statsRow?.visible || 0, hidden: statsRow?.hidden || 0 },
-    channels: (await env.DB.prepare('SELECT chat_id, title, username FROM channels ORDER BY title')
-      .all().catch(() => ({ results: [] }))).results,
+    channels: (await (await listChannels(env)).json()).channels,
   });
 }
 

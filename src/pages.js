@@ -4,15 +4,15 @@
 const STYLE = `
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   :root {
-    --bg: #0b0b10; --surface: #15151d; --surface2: #1d1d28; --line: #262633;
-    --text: #f4f4f8; --muted: #9b9bab; --accent: #ff3b5c; --accent2: #ff7a59;
+    --bg: #0e1016; --surface: #171b26; --surface2: #1f2433; --line: #2a3042;
+    --text: #f2f4fa; --muted: #9aa3b8; --accent: #7c5cff; --accent2: #00c2a8;
   }
   body {
     margin: 0; color: var(--text);
     font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     background:
-      radial-gradient(900px 420px at 85% -10%, rgba(255,59,92,.20), transparent 60%),
-      radial-gradient(700px 380px at -10% 0%, rgba(255,122,89,.12), transparent 55%),
+      radial-gradient(900px 420px at 85% -10%, rgba(124,92,255,.22), transparent 60%),
+      radial-gradient(700px 380px at -10% 0%, rgba(0,194,168,.12), transparent 55%),
       var(--bg);
     min-height: 100vh;
   }
@@ -23,7 +23,7 @@ const STYLE = `
   .stats { color: var(--muted); font-size: 13px; }
   .searchbar {
     display: flex; align-items: center; gap: 10px; margin-top: 18px;
-    background: rgba(21,21,29,.85); border: 1px solid var(--line);
+    background: rgba(23,27,38,.88); border: 1px solid var(--line);
     border-radius: 16px; padding: 0 14px; backdrop-filter: blur(8px);
   }
   .searchbar:focus-within { border-color: var(--accent); }
@@ -46,7 +46,7 @@ const STYLE = `
     border: 1px solid var(--line); background: var(--surface); color: var(--muted);
     padding: 8px 14px; border-radius: 999px; font: inherit; font-size: 14px; cursor: pointer;
   }
-  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .chip.on { background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: transparent; color: #fff; font-weight: 650; }
   .chip.danger { color: #ff8fa3; }
   select {
     margin-inline-start: auto; background: var(--surface); color: var(--text);
@@ -56,7 +56,7 @@ const STYLE = `
   .track {
     display: flex; align-items: center; gap: 12px; width: 100%; text-align: start;
     padding: 10px; margin-top: 8px; border: 1px solid transparent; border-radius: 16px;
-    background: rgba(21,21,29,.72); color: inherit; cursor: pointer; font: inherit;
+    background: rgba(23,27,38,.78); color: inherit; cursor: pointer; font: inherit;
     transition: background .15s, border-color .15s;
   }
   .track:hover { background: var(--surface2); }
@@ -72,7 +72,17 @@ const STYLE = `
   .pillbtn { background: var(--accent); color: #fff; border: 0; border-radius: 999px;
     padding: 8px 16px; font-size: 14px; cursor: pointer; flex: none; }
   .bar { height: 8px; background: var(--surface2); border-radius: 999px; overflow: hidden; margin: 6px 0; }
-  .bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), #ff7a59); transition: width .5s; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .5s; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px;
+    padding: 16px; margin-top: 14px; }
+  .card h3 { margin: 0 0 10px; font-size: 15px; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+    background: var(--surface2); color: var(--muted); border: 1px solid var(--line); }
+  .badge.live { color: #35e0c0; border-color: rgba(0,194,168,.45); }
+  .badge.warn { color: #ffb86b; border-color: rgba(255,184,107,.45); }
+  .chanrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 0;
+    border-top: 1px solid var(--line); }
+  .chanrow:first-of-type { border-top: 0; }
   .meta { min-width: 0; flex: 1; }
   .title { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .track.active .title { color: var(--accent); }
@@ -88,7 +98,7 @@ const STYLE = `
   .empty { color: var(--muted); text-align: center; margin-top: 48px; line-height: 2; }
   .queuebox {
     margin-top: 22px; border: 1px solid var(--line); border-radius: 16px;
-    padding: 12px 14px; background: rgba(21,21,29,.72); display: none;
+    padding: 12px 14px; background: rgba(23,27,38,.78); display: none;
   }
   .queuebox h2 { font-size: 14px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
   .qrow { display: flex; align-items: center; gap: 8px; padding: 6px 0; font-size: 14px; }
@@ -124,7 +134,7 @@ const STYLE = `
   #play {
     width: 58px; height: 58px; color: #fff;
     background: linear-gradient(135deg, var(--accent), var(--accent2));
-    box-shadow: 0 8px 24px rgba(255,59,92,.35);
+    box-shadow: 0 8px 24px rgba(124,92,255,.40);
   }
   #volume { flex: none; width: 90px; }
   @media (max-width: 560px) { #volume, .hide-sm { display: none; } h1 { font-size: 25px; } }
@@ -368,7 +378,7 @@ function renderViews() {
     var count = allTracks.filter(function (t) {
       return String(t.id).startsWith(c.chat_id + ':');
     }).length;
-    if (count) chips.push({ key: 'channel:' + c.chat_id, label: (c.title || c.username || c.chat_id) + ' (' + count + ')' });
+    if (count) chips.push({ key: 'channel:' + c.chat_id, label: (c.title || c.username || 'Channel') + ' · ' + c.chat_id + ' (' + count + ')' });
   });
   Object.keys(playlists).forEach(function (name) {
     chips.push({ key: 'playlist:' + name, label: name + ' (' + playlists[name].length + ')' });
@@ -692,25 +702,49 @@ load();
   function renderImports(data) {
     document.getElementById('settingsLocked').style.display = 'none';
     document.getElementById('settingsBody').style.display = 'block';
-    var html = '<div class="meta">Library: ' + data.library.visible + ' songs, ' +
-      data.library.hidden + ' hidden</div>';
-    data.imports.forEach(function (job) {
-      var pct = job.percent === null ? 0 : job.percent;
-      html += '<div style="margin-top:12px"><b>' + esc(job.source) + '</b> · ' + esc(job.status) +
-        (job.percent === null ? ' · ' + job.scanned + ' posts scanned'
-          : ' · ' + job.percent + '% (' + job.scanned + '/' + job.last_id + ')') +
-        '<div class="bar"><div style="width:' + pct + '%"></div></div>' +
-        '<div class="meta">' + job.added + ' songs added' +
-        (job.awaiting ? ' · ' + job.awaiting + ' waiting approval' : '') +
-        (job.duplicates ? ' · ' + job.duplicates + ' duplicates' : '') + '</div></div>';
-    });
+    var active = data.imports.filter(function (j) { return j.status === 'active'; });
+    var attention = data.imports.filter(function (j) { return j.awaiting > 0; });
+    var html = '<div class="card"><h3>Channels</h3>';
+    if (!(data.channels || []).length) html += '<div class="meta">No channels yet. Add one above.</div>';
     (data.channels || []).forEach(function (c) {
-      html += '<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-        '<b dir="auto">' + esc(c.title || c.username || c.chat_id) + '</b>' +
+      var job = data.imports.find(function (j) { return j.source === c.chat_id; });
+      html += '<div class="chanrow"><div class="meta"><b dir="auto">' +
+        esc(c.title || c.username || 'Channel') + '</b>' +
+        '<div class="sub">' + esc(c.chat_id) +
+        (c.username ? ' · @' + esc(c.username) : '') + '</div></div>' +
+        (job && job.status === 'active'
+          ? '<span class="badge live">Importing ' + (job.percent === null ? '' : job.percent + '%') + '</span>'
+          : '<span class="badge">Auto-check every 6h</span>') +
         '<button class="pillbtn" data-rescan="' + esc(c.chat_id) + '">Rescan</button>' +
-        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#3a3f4a">Remove</button></div>';
+        '<button class="pillbtn" data-remove="' + esc(c.chat_id) + '" style="background:#2a3042">Remove</button></div>';
+      if (job && job.status === 'active') {
+        html += '<div class="bar"><div style="width:' + (job.percent || 0) + '%"></div></div>' +
+          '<div class="meta">' + job.scanned + '/' + (job.last_id || '?') + ' posts · ' +
+          job.added + ' songs added</div>';
+      }
     });
-    document.getElementById('importsList').innerHTML = html || '<div class="meta">No channels yet.</div>';
+    html += '</div>';
+    if (attention.length) {
+      html += '<div class="card"><h3>Needs attention</h3>' + attention.map(function (j) {
+        return '<div class="chanrow"><span class="badge warn">' + j.awaiting +
+          ' possible duplicates</span><span class="meta">' + esc(j.source) +
+          ' — decide in the bot with Add anyway / Skip.</span></div>';
+      }).join('') + '</div>';
+    }
+    html += '<div class="card"><h3>History</h3>';
+    if (!data.imports.length) html += '<div class="meta">Nothing imported yet.</div>';
+    data.imports.forEach(function (job) {
+      var when = job.created_at ? new Date(job.created_at * 1000).toLocaleString() : '';
+      html += '<div class="chanrow"><span class="badge' +
+        (job.status === 'active' ? ' live' : '') + '">' + esc(job.status) + '</span>' +
+        '<div class="meta"><b>' + esc(job.source) + '</b><div class="sub">' + esc(when) +
+        ' · ' + job.added + ' added · ' + job.duplicates + ' duplicates · ' +
+        job.non_song + ' non-song · ' + job.failed + ' empty/deleted</div></div></div>';
+    });
+    html += '</div><div class="meta" style="margin-top:10px">Library: ' +
+      data.library.visible + ' songs · ' + data.library.hidden + ' hidden. ' +
+      'Channels are checked automatically every 6 hours for new songs.</div>';
+    document.getElementById('importsList').innerHTML = html;
     document.querySelectorAll('[data-rescan]').forEach(function (b) {
       b.addEventListener('click', function () {
         fetch('/api/admin/add-channel', { method: 'POST', headers: headers(),
