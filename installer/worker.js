@@ -24,6 +24,15 @@ export default {
     if (url.pathname === '/webhook' && request.method === 'POST') {
       return handleWebhook(request, env);
     }
+    if (url.pathname === '/setup' && request.method === 'POST'
+      && request.headers.get('x-setup-secret') === env.WEBHOOK_SECRET) {
+      const res = await tg(env.BOT_TOKEN, 'setWebhook', {
+        url: `${url.origin}/webhook`,
+        secret_token: env.WEBHOOK_SECRET,
+        allowed_updates: ['message', 'callback_query'],
+      });
+      return Response.json({ ok: !!res?.ok });
+    }
     return new Response('Telegram Music Player installer bot. Talk to it on Telegram.', {
       headers: { 'content-type': 'text/plain; charset=utf-8' },
     });
