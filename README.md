@@ -1,8 +1,11 @@
+![Music Player](assets/banner-jellykit.svg)
+
 # Telegram Music Player
+
+> [فارسی](README_fa.md)
 
 **Your Telegram channels, as a personal web music player.**
 
-> [فارسی](README_fa.md)
 >
 > **Get yours:** [@music_player_installer_bot](https://t.me/music_player_installer_bot)
 >

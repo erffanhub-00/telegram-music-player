@@ -1,8 +1,11 @@
+![Music Player](assets/banner-jellykit.svg)
+
 # پلیر موزیک تلگرام
+
+> [English](README.md)
 
 **کانال‌های تلگرامت، به‌صورت یک پلیر موزیک شخصی روی وب.**
 
-> [English](README.md)
 >
 > **برای خودت بساز:** [@music_player_installer_bot](https://t.me/music_player_installer_bot)
 >
